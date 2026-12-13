@@ -1,0 +1,710 @@
+diff --git a/BUILD-WINDOWS.bat b/BUILD-WINDOWS.bat
+new file mode 100644
+index 0000000..6248fba
+--- /dev/null
++++ b/BUILD-WINDOWS.bat
+@@ -0,0 +1,19 @@
++@echo off
++setlocal
++cd /d "%~dp0"
++set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
++where cargo >nul 2>&1 || (echo Install Rust from https://rustup.rs/ first. & pause & exit /b 1)
++rustup target add x86_64-pc-windows-msvc || goto fail
++rem Use the original OpenMTM2 icon art, as the upstream release script does.
++set "OMC_WIN_ICON=%CD%\openmetalcrush.ico"
++if not exist "%OMC_WIN_ICON%" (
++    powershell -NoProfile -ExecutionPolicy Bypass -File "%CD%\tools\release\prepare-icon.ps1" || goto fail
++)
++cargo build --release --locked --target x86_64-pc-windows-msvc -p openmetalcrush || goto fail
++echo EXE: %CD%\target\x86_64-pc-windows-msvc\release\openmetalcrush.exe
++pause
++exit /b 0
++:fail
++echo Build failed. Check the errors above.
++pause
++exit /b 1
+diff --git a/crates/omc-rules/src/camera_rig.rs b/crates/omc-rules/src/camera_rig.rs
+index 4a2ff6b..7bc5809 100644
+--- a/crates/omc-rules/src/camera_rig.rs
++++ b/crates/omc-rules/src/camera_rig.rs
+@@ -180,6 +180,17 @@ impl CameraRig {
+     }
+ 
+     /// The view is placed as if newly picked on the next frame (replay.js `lastView = -1`: the free camera put away).
++    pub fn recenter_camera(&mut self) {
++        self.pitch_by = 0.0;
++        self.heading_by = 0.0;
++        self.kept_tilt.remove(&self.view);
++        self.kept_turn.remove(&self.view);
++        self.look.reset();
++        self.look.set_back(false);
++        self.chase.reset();
++        self.kept_changed = true;
++    }
++
+     pub fn reset_view(&mut self) {
+         self.last_view = None;
+     }
+@@ -243,11 +254,12 @@ impl CameraRig {
+     }
+ 
+     /// View Left and View Right turn the chase camera round the truck, a quarter turn a second (`0x52cd90`).
+-    fn turn(&mut self, keys: ViewKeys, dt: f64) {
++    fn turn(&mut self, keys: ViewKeys, pad_turn: f64, dt: f64) {
+         if dt <= 0.0 || !camera_mode(self.view).is_some_and(|m| m.dist > 0.0) {
+             return;
+         }
+-        let way = (keys.view_left as i32 - keys.view_right as i32) as f64;
++        let key_way = (keys.view_left as i32 - keys.view_right as i32) as f64;
++        let way = if key_way != 0.0 { key_way } else { -pad_turn };
+         if way != 0.0 {
+             self.heading_by = (self.heading_by + way * angle(CAMERA_PITCH_RATE) * dt.min(0.1)) % (PI * 2.0);
+             self.kept_turn.insert(self.view, self.heading_by);
+@@ -288,6 +300,10 @@ impl CameraRig {
+ 
+     /// Places the camera for this frame (`placeCamera`).
+     pub fn frame(&mut self, p: &WatchedTruck, keys: ViewKeys, pad_tilt: f64, dt: f64, world: &CameraWorld) -> CameraView {
++        self.frame_with_pad_turn(p, keys, pad_tilt, 0.0, dt, world)
++    }
++
++    pub fn frame_with_pad_turn(&mut self, p: &WatchedTruck, keys: ViewKeys, pad_tilt: f64, pad_turn: f64, dt: f64, world: &CameraWorld) -> CameraView {
+         let base_fov = fov_base(self.settings.chase_fov);
+         if self.last_view != Some(self.view) {
+             self.last_view = Some(self.view);
+@@ -300,7 +316,7 @@ impl CameraRig {
+             self.fov = fov_for(self.view, base_fov);
+         }
+         self.tilt(keys, pad_tilt, dt);
+-        self.turn(keys, dt);
++        self.turn(keys, pad_turn, dt);
+         self.look.set_back(keys.look_back);
+         self.look.step(dt);
+         if self.view == 0 {
+diff --git a/crates/omc-rules/src/input/bindings.rs b/crates/omc-rules/src/input/bindings.rs
+index 20db425..290e286 100644
+--- a/crates/omc-rules/src/input/bindings.rs
++++ b/crates/omc-rules/src/input/bindings.rs
+@@ -40,6 +40,7 @@ pub const ACTIONS: &[Action] = &[
+     // The game's four View keys (MONSTER_EXE_ANALYSIS.md 11).
+     a("viewLeft", "View Left"),
+     a("viewRight", "View Right"),
++    a("recenterCamera", "Recenter Camera"),
+     a("cameraUp", "View Forward"),
+     a("cameraDown", "View Back"),
+     a("map", "Map"),
+@@ -80,7 +81,8 @@ pub fn default_keys(id: &str) -> &'static [&'static str] {
+         "fps" => &["KeyU"],
+         // The game's Insert and Delete.
+         "viewLeft" => &["Insert"],
+-        "viewRight" => &["Delete"],
++        "viewRight" => &["End"],
++        "recenterCamera" => &["Delete"],
+         // Held: the chase camera tilts (cameras.rs `CAMERA_PITCH_RATE`), as the game's keypad minus and plus.
+         "cameraUp" => &["Minus", "NumpadSubtract"],
+         "cameraDown" => &["Equal", "NumpadAdd"],
+@@ -114,11 +116,13 @@ impl Bindings {
+     }
+ }
+ 
+-/// The defaults with the player's changes on top; unknown actions and empty lists are ignored (`mergeBindings`).
++/// The defaults with the player's changes on top; unknown actions are ignored; empty lists explicitly unbind (`mergeBindings`).
+ pub fn merge_bindings(saved: Option<&BTreeMap<String, Vec<String>>>) -> Bindings {
+     let mut merged = BTreeMap::new();
+     for action in ACTIONS {
+-        let codes = saved.and_then(|s| s.get(action.id)).filter(|c| !c.is_empty());
++        let codes = saved.and_then(|s| s.get(action.id));
++        // Migrate the old default Delete binding when introducing camera recenter.
++        let codes = if action.id == "viewRight" && saved.and_then(|s| s.get("recenterCamera")).is_none() && codes.is_some_and(|c| c.len() == 1 && c[0] == "Delete") { None } else { codes };
+         merged.insert(
+             action.id,
+             match codes {
+@@ -180,7 +184,7 @@ mod tests {
+         saved.insert("accelerate".to_string(), vec![]);
+         saved.insert("bogus".to_string(), vec!["KeyZ".to_string()]);
+         let m = merge_bindings(Some(&saved));
+-        assert_eq!(m.keys("accelerate"), default_keys("accelerate"));
++        assert!(m.keys("accelerate").is_empty());
+         assert_eq!(m.0.len(), ACTIONS.len());
+     }
+ 
+diff --git a/crates/omc-rules/src/input/pad_bindings.rs b/crates/omc-rules/src/input/pad_bindings.rs
+index 3576ba7..b821db0 100644
+--- a/crates/omc-rules/src/input/pad_bindings.rs
++++ b/crates/omc-rules/src/input/pad_bindings.rs
+@@ -57,6 +57,7 @@ pub fn default_pad_buttons(id: &str) -> &'static [usize] {
+         "handbrake" => &[pad::DOWN],
+         "helicopter" => &[pad::Y],
+         "camera" => &[pad::X],
++        "recenterCamera" => &[pad::RS],
+         "dashboard" => &[pad::A],
+         "map" => &[pad::B],
+         "pause" => &[pad::START],
+diff --git a/crates/omc-rules/src/settings.rs b/crates/omc-rules/src/settings.rs
+index b87ace4..fac91fd 100644
+--- a/crates/omc-rules/src/settings.rs
++++ b/crates/omc-rules/src/settings.rs
+@@ -432,6 +432,8 @@ pub struct Settings {
+     pub loose_wheels: bool,
+     pub loose_wheels_repair_s: u32,
+     pub auto_shift: bool,
++    pub mtm_handbrake: bool,
++    pub mtm_physics_enhancements: bool,
+     pub steering_response: u32,
+     pub steer_model: SteerModel,
+     pub steer_range: u32,
+@@ -653,6 +655,8 @@ impl Default for Settings {
+             loose_wheels: false,
+             loose_wheels_repair_s: 8,
+             auto_shift: true,
++            mtm_handbrake: true,
++            mtm_physics_enhancements: true,
+             steering_response: 10,
+             steer_model: SteerModel::Original,
+             steer_range: 90,
+diff --git a/crates/omc-sim/src/init.rs b/crates/omc-sim/src/init.rs
+index fdea7e6..44e9c8d 100644
+--- a/crates/omc-sim/src/init.rs
++++ b/crates/omc-sim/src/init.rs
+@@ -578,6 +578,10 @@ pub struct SessionInit {
+     #[serde(default)]
+     pub auto_shift: Option<bool>,
+     #[serde(default)]
++    pub mtm_handbrake: Option<bool>,
++    #[serde(default)]
++    pub mtm_physics_enhancements: Option<bool>,
++    #[serde(default)]
+     pub shift_in_auto: bool,
+     #[serde(default)]
+     pub checkpoint_heli: bool,
+diff --git a/crates/omc-sim/src/session.rs b/crates/omc-sim/src/session.rs
+index 9c7cfce..b2aba74 100644
+--- a/crates/omc-sim/src/session.rs
++++ b/crates/omc-sim/src/session.rs
+@@ -1109,6 +1109,8 @@ pub struct World {
+     pub world_ft: f64,
+     pub rules: Mtm2Rules,
+     pub physics: PhysicsModel,
++    pub mtm_handbrake: bool,
++    pub mtm_physics_enhancements: bool,
+     /// 4x4 Evolution's rules under its physics (`rules` is their `base`).
+     pub evo_rules: Option<EvoRules>,
+     /// The CPR Skill Level's aids for the player (Options, Advanced; game/cpr-driver.js `cprAids`).
+@@ -1755,6 +1757,8 @@ impl Session {
+             world_ft,
+             rules,
+             physics,
++            mtm_handbrake: init.mtm_handbrake.unwrap_or(true),
++            mtm_physics_enhancements: init.mtm_physics_enhancements.unwrap_or(true),
+             evo_rules,
+             cpr_player_aids: cpr_aids(init.cpr_skill.as_deref()),
+             ai_behaviour,
+@@ -3698,19 +3702,20 @@ impl Session {
+             shift_up: self.keys.shift_up,
+             shift_down: self.keys.shift_down,
+         };
++        let mtm = matches!(w.physics, PhysicsModel::Mtm2 | PhysicsModel::Cp4);
++        t.state.controls.mtm_physics_enhancements = !mtm || w.mtm_physics_enhancements;
+         apply_keyboard(&mut t.state.controls, &keys, &ctx);
+         if let Some(j) = joystick {
+             apply_joystick(&mut t.state.controls, j, &ctx);
+         }
+-        // An Evolution truck's handbrake: under its own physics the game's (rear brakes locked, rear grip a tenth);
+-        // under MTM physics the rear brakes locked.
+-        if t.evo_vehicle {
+-            let handbrake = self.keys.handbrake || joystick_handbrake;
+-            match &mut t.model {
+-                TruckModel::Evo(p) => p.state.handbrake = handbrake,
+-                _ if handbrake => t.state.controls.brake_rear = 1.0,
+-                _ => {}
+-            }
++        // Local experimental extension: enable the existing handbrake input for MTM physics too.
++        let handbrake = self.keys.handbrake || joystick_handbrake;
++        t.state.controls.handbrake = handbrake && go && matches!(&t.model, TruckModel::Mtm2)
++            && (!mtm || w.mtm_handbrake);
++        match &mut t.model {
++            TruckModel::Evo(p) => p.state.handbrake = handbrake,
++            TruckModel::Cpr(_) if handbrake && go => t.state.controls.brake_rear = 1.0,
++            _ => {}
+         }
+         // The Drive Mode key (0x489a90): the transfer case 2WD, 4WD High, 4WD Low and round, under Evo physics; a
+         // vehicle without four-wheel drive (drive_type 0) stays in 2WD.
+@@ -4249,6 +4254,10 @@ impl Session {
+                 }
+             }
+             TruckModel::Mtm2 => {
++                if matches!(w.physics, PhysicsModel::Mtm2 | PhysicsModel::Cp4) {
++                    t.state.controls.mtm_physics_enhancements = w.mtm_physics_enhancements;
++                    if !w.mtm_handbrake { t.state.controls.handbrake = false; }
++                }
+                 step_truck(&mut t.state, &t.params, &ctx, dt);
+             }
+         }
+diff --git a/crates/omc-ui/src/bitmap/context.rs b/crates/omc-ui/src/bitmap/context.rs
+index 81d974d..db6fdbf 100644
+--- a/crates/omc-ui/src/bitmap/context.rs
++++ b/crates/omc-ui/src/bitmap/context.rs
+@@ -185,6 +185,7 @@ pub enum MenuAction {
+     StartRace(RaceRequest),
+     /// The Options dialog (egui).
+     OpenOptions,
++    ToggleFullscreen,
+     /// The Options dialog on one extension's settings (the Races screen's Settings beside Mode).
+     OpenExtensionOptions(String),
+     /// The Web Page button: openmtm2.github.io in the system's browser.
+@@ -246,6 +247,7 @@ pub struct MenuContext<'a> {
+     pub results: Option<&'a RaceResults>,
+     /// The name and version the About screen and the start show (`product.rs`).
+     pub product: (&'a str, &'a str),
++    pub fullscreen: bool,
+     /// The installed game's build, when the exe could be read.
+     pub exe_version: Option<&'a str>,
+     /// The truck preview a screen wants drawn this frame.
+diff --git a/crates/omc-ui/src/bitmap/screens/drivers.rs b/crates/omc-ui/src/bitmap/screens/drivers.rs
+index ff4883c..09e0108 100644
+--- a/crates/omc-ui/src/bitmap/screens/drivers.rs
++++ b/crates/omc-ui/src/bitmap/screens/drivers.rs
+@@ -13,7 +13,7 @@ use super::Screen;
+ use crate::bitmap::context::{MenuContext, PreviewControl, PreviewRequest};
+ use crate::bitmap::menus::Nav;
+ use crate::bitmap::stage::{frame, BarAction, FrameSpec};
+-use crate::bitmap::ui::{colors, FontKind, Ui};
++use crate::bitmap::ui::{colors, Align, FontKind, Ui, SOFT_SHADOW};
+ use omc_rules::profile::MAX_NAME_LENGTH;
+ 
+ pub const DIFFICULTIES: [&str; 3] = ["Rookie", "Intermediate", "Professional"];
+@@ -82,6 +82,10 @@ impl Screen for Drivers {
+             ctx.data.dirty.profiles = true;
+         }
+         if let Some((file, _)) = trucks.get(at) {
++            if let Some(truck) = ctx.catalog.truck(file) {
++                let pod = format!("POD: {}", truck.pod.replace('/', "\\"));
++                ui.text_in_shadowed(FontKind::Px(10), [230.0, 182.0, 366.0, 16.0], &pod, colors::WHITE, Align::Right, SOFT_SHADOW);
++            }
+             let rect = [354.0, 199.0, 242.0, 184.0];
+             let drag = ui.drag_area("drivers.preview", rect);
+             let control = PreviewControl { drag: drag.map_or(0.0, |d| d[0]), held: drag.is_some(), zoom: ui.wheel_over(rect) };
+diff --git a/crates/omc-ui/src/bitmap/screens/net_kit.rs b/crates/omc-ui/src/bitmap/screens/net_kit.rs
+index b7aa54b..784b242 100644
+--- a/crates/omc-ui/src/bitmap/screens/net_kit.rs
++++ b/crates/omc-ui/src/bitmap/screens/net_kit.rs
+@@ -148,6 +148,7 @@ pub mod test_support {
+                 race_config: &mut self.race_config,
+                 results: None,
+                 product: ("OMC", "0"),
++                fullscreen: false,
+                 exe_version: None,
+                 preview: None,
+                 preview_second: None,
+diff --git a/crates/omc-ui/src/bitmap/screens/races.rs b/crates/omc-ui/src/bitmap/screens/races.rs
+index f75ff4e..b14d044 100644
+--- a/crates/omc-ui/src/bitmap/screens/races.rs
++++ b/crates/omc-ui/src/bitmap/screens/races.rs
+@@ -351,6 +351,8 @@ impl Screen for Races {
+             }
+         }
+         let track = self.track(ctx).cloned().unwrap_or(track);
++        let pod = format!("POD: {}", track.pod.replace('/', "\\"));
++        ui.text_in_shadowed(FontKind::Px(10), [42.0, 331.0, 554.0, 16.0], &pod, colors::WHITE, Align::Left, SOFT_SHADOW);
+         // An extension's length is its setting, which Options may have changed meanwhile.
+         if let (Some(l), false) = (ext::extension_length(&ctx.data.settings.extensions, self.extension()), ui.editing_text("races.laps").is_some()) {
+             self.laps = l.to_string();
+diff --git a/crates/omc-ui/src/bitmap/screens/start.rs b/crates/omc-ui/src/bitmap/screens/start.rs
+index 8619b9a..dbc7465 100644
+--- a/crates/omc-ui/src/bitmap/screens/start.rs
++++ b/crates/omc-ui/src/bitmap/screens/start.rs
+@@ -4,10 +4,10 @@
+ //! yellow one. The modern stage's photo is the browser build's own asset and is not drawn.
+ 
+ use super::Screen;
+-use crate::bitmap::context::MenuContext;
++use crate::bitmap::context::{MenuContext, MenuAction};
+ use crate::bitmap::menus::Nav;
+ use crate::bitmap::stage::{frame, Bar, FrameSpec};
+-use crate::bitmap::ui::Ui;
++use crate::bitmap::ui::{Ui, ButtonStyle};
+ 
+ pub struct Start;
+ 
+@@ -15,6 +15,12 @@ impl Screen for Start {
+     fn ui(&mut self, ui: &mut Ui, ctx: &mut MenuContext) -> Nav {
+         let title = ctx.product.0.to_string();
+         let out = frame(ui, ctx, &FrameSpec { title: &title, plain_title: true, backdrop: Some("START"), bar: Bar::Start, ..Default::default() });
++        let options = ctx.tr("Options");
++        let label = ctx.tr(if ctx.fullscreen { "Windowed" } else { "Fullscreen" });
++        let right = 10.0 + ui.utility_rect(10.0, &options)[2] + 8.0;
++        if ui.button("start.fullscreen", ui.utility_rect(right, &label), &label, ButtonStyle::Utility, true) {
++            ctx.actions.push(MenuAction::ToggleFullscreen);
++        }
+         if let Some(a) = out.action {
+             return Nav::Bar(a);
+         }
+diff --git a/crates/omc-ui/src/panels/options.rs b/crates/omc-ui/src/panels/options.rs
+index 049a528..af84761 100644
+--- a/crates/omc-ui/src/panels/options.rs
++++ b/crates/omc-ui/src/panels/options.rs
+@@ -15,7 +15,7 @@ use omc_rules::about::{build_kind, resolve_skin};
+ use omc_rules::cameras::{short_view_choices, short_views, CAMERA_SYSTEMS};
+ use omc_rules::extension_settings::{clamp_number, extension_by_id, json_number, set_extension_setting, settings_for_extension, ExtKind, EXTENSIONS};
+ use omc_rules::graphics::{apply_graphics, detect_graphics, GraphicsChoice, Hardware, GRAPHICS_HINT, GRAPHICS_PRESETS, RENDER_SCALES};
+-use omc_rules::input::bindings::{code_label, conflict_for, default_keys, merge_bindings, ACTIONS};
++use omc_rules::input::bindings::{code_label, merge_bindings, ACTIONS};
+ use omc_rules::input::pad_bindings::{bind_pad_button, merge_pad_bindings, new_press, pad_actions, pad_button_label};
+ use omc_rules::options_lists::*;
+ use omc_rules::race_setup::{cpu_names, ordinal, CPU_NAMES, CPU_NAME_MAX, START_PLACES};
+@@ -180,12 +180,10 @@ impl OptionsPanel {
+             return true;
+         }
+         let mut bindings = merge_bindings(Some(&self.draft.bindings));
+-        if let Some(other) = conflict_for(&bindings, code, action) {
+-            let mut left: Vec<String> = bindings.keys(other).iter().filter(|c| *c != code).cloned().collect();
+-            if left.is_empty() {
+-                left = default_keys(other).iter().map(|c| c.to_string()).filter(|c| c != code).collect();
++        for (&other, keys) in &mut bindings.0 {
++            if other != action {
++                keys.retain(|c| c != code);
+             }
+-            bindings.0.insert(other, left);
+         }
+         bindings.0.insert(action, vec![code.to_string()]);
+         self.draft.bindings = bindings.0.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+@@ -326,6 +324,8 @@ impl OptionsPanel {
+                 .response
+                 .on_hover_text(t.s(physics_model(s.physics.as_str()).note));
+         });
++        toggle(ui, &t.s("Enable MTM Handbrake"), &mut s.mtm_handbrake, Some(&t.s("MTM physics only; from the next race")));
++        toggle(ui, &t.s("Enable MTM Physics Enhancements"), &mut s.mtm_physics_enhancements, Some(&t.s("MTM launch torque and enhanced wheelspin; bug fixes remain enabled; from the next race")));
+         toggle(ui, &t.s("Automatic gears"), &mut s.auto_shift, None);
+         if toggle(ui, &t.s("Crash damage"), &mut s.crash_damage, Some(&t.s("Trucks dent where they are hit"))) && !s.crash_damage {
+             // Wheels damage goes with it.
+@@ -505,7 +505,7 @@ impl OptionsPanel {
+             muted(ui, &t.s(&self.note));
+             let bindings = merge_bindings(Some(&self.draft.bindings));
+             for action in ACTIONS {
+-                let text = if self.listening == Some(action.id) { "...".to_string() } else { bindings.keys(action.id).iter().map(|c| code_label(c)).collect::<Vec<_>>().join(" / ") };
++                let text = if self.listening == Some(action.id) { "...".to_string() } else if bindings.keys(action.id).is_empty() { t.s("Unassigned") } else { bindings.keys(action.id).iter().map(|c| code_label(c)).collect::<Vec<_>>().join(" / ") };
+                 let picked = row(ui, &t.s(action.label), None, |ui| ui.selectable_label(self.listening == Some(action.id), text).clicked());
+                 if picked {
+                     self.listening = Some(action.id);
+@@ -1326,6 +1326,11 @@ mod tests {
+         assert_eq!(now.keys("brake"), [accelerate[0].clone()]);
+         assert!(!now.keys("accelerate").contains(&accelerate[0]));
+         assert!(!now.keys("accelerate").is_empty());
++        panel.listening = Some("brake");
++        assert!(panel.capture_key("KeyB"));
++        let now = merge_bindings(Some(&panel.draft.bindings));
++        assert!(now.keys("handbrake").is_empty());
++        assert_eq!(now.keys("brake"), ["KeyB"]);
+         assert!(panel.unsaved());
+         panel.listening = Some("left");
+         assert!(panel.capture_key("Escape"));
+diff --git a/crates/openmetalcrush/src/app.rs b/crates/openmetalcrush/src/app.rs
+index 7b19923..a2155ca 100644
+--- a/crates/openmetalcrush/src/app.rs
++++ b/crates/openmetalcrush/src/app.rs
+@@ -784,6 +784,10 @@ impl App {
+             }
+             return;
+         }
++        if b.is("recenterCamera", &name) && !combination {
++            self.rig.recenter_camera();
++            return;
++        }
+         // A watched race: B the free camera, Left and Right the truck watched (not in GOLD's slew mode).
+         if self.watching && !combination {
+             if name == "KeyB" && self.flyer.is_some() {
+@@ -1347,7 +1351,8 @@ impl App {
+         let ps = &self.pad_settings;
+         let pad = self.pads.pad().filter(|_| driving_pad);
+         let pad_sample = self.gamepad.sample(pad, ps.pedals, &ps.bindings, ps.dead_zone);
+-        let pad_tilt = self.gamepad.camera(pad, &ps.bindings).tilt;
++        let pad_camera = self.gamepad.camera(pad, &ps.bindings);
++        let pad_tilt = pad_camera.tilt;
+         let held = self.keyboard.sample();
+         let mut drive = drive_input(held, pad_sample, ps.steering);
+         // The harness's rescues (`OMC_SHOT_HELI=n`, with --bench only): the helicopter key pressed n times through the
+@@ -1633,7 +1638,7 @@ impl App {
+             // CP4 beta 0.54 hotfix 4's chase cameras and the surface models (race.js `surfaces: surfaceSight`).
+             let sight = self.surface_models.as_deref().map(|m| move |a: [f64; 3], b: [f64; 3]| m.segment_hit(&a, &b));
+             let world = CameraWorld { height: &drawn_height, straights: &self.straights, centroid, surfaces: sight.as_ref().map(|f| f as omc_rules::cameras::BlockedFn) };
+-            let mut view = self.rig.frame(&watched, keys, pad_tilt, if self.frozen { 0.0 } else { dt }, &world);
++            let mut view = self.rig.frame_with_pad_turn(&watched, keys, pad_tilt, pad_camera.turn, if self.frozen { 0.0 } else { dt }, &world);
+             // The free camera of a watched race flies instead (ui/fly-controller.js `step`, `apply`).
+             if let Some(f) = self.flyer.as_mut().filter(|f| f.enabled()) {
+                 f.set_blocked(self.paused || self.finish_sent || self.shell.blocks_game_input());
+diff --git a/crates/openmetalcrush/src/menu_race.rs b/crates/openmetalcrush/src/menu_race.rs
+index 6a9c373..c0bcef4 100644
+--- a/crates/openmetalcrush/src/menu_race.rs
++++ b/crates/openmetalcrush/src/menu_race.rs
+@@ -147,6 +147,11 @@ pub fn build_with(
+         cpr_skill: settings.cpr_skill.as_str().to_string(),
+     };
+     let mut init = session_init(&build, &rules, req.difficulty as i32, &o)?;
++    // Free roam has no race runtime, countdown, lap scoring or finish.
++    if free_roam {
++        init.race = None;
++        init.checkpoint_gates = None;
++    }
+     if init.trucks.is_empty() {
+         return Err(format!("{} has no start grid.", track.name));
+     }
+diff --git a/crates/openmetalcrush/src/race_settings.rs b/crates/openmetalcrush/src/race_settings.rs
+index 947032f..b97851d 100644
+--- a/crates/openmetalcrush/src/race_settings.rs
++++ b/crates/openmetalcrush/src/race_settings.rs
+@@ -89,6 +89,8 @@ impl PadSettings {
+ /// truck drives itself; `player`: the player's grid slot.
+ pub fn apply_to_init(init: &mut SessionInit, s: &Settings, demo: bool, player: Option<usize>) {
+     init.auto_shift = Some(s.auto_shift);
++    init.mtm_handbrake = Some(s.mtm_handbrake);
++    init.mtm_physics_enhancements = Some(s.mtm_physics_enhancements);
+     init.shift_in_auto = s.shift_in_auto;
+     init.checkpoint_heli = s.checkpoint_heli;
+     init.steering_response = Some(s.steering_response as f64);
+diff --git a/crates/openmetalcrush/src/screens.rs b/crates/openmetalcrush/src/screens.rs
+index 59b8d1f..a742793 100644
+--- a/crates/openmetalcrush/src/screens.rs
++++ b/crates/openmetalcrush/src/screens.rs
+@@ -44,7 +44,7 @@ use winit::application::ApplicationHandler;
+ use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+ use winit::event_loop::{ActiveEventLoop, ControlFlow};
+ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+-use winit::window::{Window, WindowId};
++use winit::window::{Fullscreen, Window, WindowId};
+ 
+ /// The menus' art, read from the mounted archives once and kept (the `images` cache of OpenMTM2's `ui/frame.js`).
+ struct ArtCache {
+@@ -466,6 +466,7 @@ impl Game {
+             race_config: &mut self.race_config,
+             results: self.results.as_ref(),
+             product: (crate::product::NAME, crate::product::VERSION),
++            fullscreen: self.window.as_ref().is_some_and(|w| w.fullscreen().is_some()),
+             exe_version: exe.as_deref(),
+             preview: None,
+             preview_second: None,
+@@ -740,6 +741,11 @@ impl Game {
+     fn menu_action(&mut self, a: MenuAction, event_loop: &ActiveEventLoop) {
+         match a {
+             MenuAction::StartRace(req) => self.start_loading(req),
++            MenuAction::ToggleFullscreen => {
++                if let Some(window) = &self.window {
++                    window.set_fullscreen(if window.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) });
++                }
++            }
+             MenuAction::OpenOptions => {
+                 let (Some(panels), Some(window), Some(renderer)) = (self.panels.as_mut(), self.window.as_ref(), self.renderer.as_ref()) else { return };
+                 let adapter = renderer.adapter_name().to_string();
+diff --git a/tools/release/prepare-icon.ps1 b/tools/release/prepare-icon.ps1
+new file mode 100644
+index 0000000..1d079f3
+--- /dev/null
++++ b/tools/release/prepare-icon.ps1
+@@ -0,0 +1,17 @@
++$ErrorActionPreference = 'Stop'
++$root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
++$png = Join-Path $root 'openmetalcrush-icon.png'
++$ico = Join-Path $root 'openmetalcrush.ico'
++if (-not (Test-Path $png)) {
++    Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/juanputrerasm/OpenMTM2/main/icons/icon-256.png' -OutFile $png
++}
++[byte[]]$data = [IO.File]::ReadAllBytes($png)
++if ($data.Length -lt 24 -or [BitConverter]::ToString($data,0,8) -ne '89-50-4E-47-0D-0A-1A-0A') { throw 'Invalid icon PNG' }
++if ([BitConverter]::ToString($data,16,8) -ne '00-00-01-00-00-00-01-00') { throw 'Expected 256x256 icon PNG' }
++$stream = [IO.File]::Create($ico)
++$writer = New-Object IO.BinaryWriter($stream)
++try {
++    $writer.Write([uint16]0); $writer.Write([uint16]1); $writer.Write([uint16]1)
++    $writer.Write([byte[]]@(0,0,0,0)); $writer.Write([uint16]1); $writer.Write([uint16]32)
++    $writer.Write([uint32]$data.Length); $writer.Write([uint32]22); $writer.Write($data)
++} finally { $writer.Dispose() }
+diff --git a/vendor/openphotex/openphotex-sim/src/mtm2/truck/controls.rs b/vendor/openphotex/openphotex-sim/src/mtm2/truck/controls.rs
+index 3f445cd..c822a02 100644
+--- a/vendor/openphotex/openphotex-sim/src/mtm2/truck/controls.rs
++++ b/vendor/openphotex/openphotex-sim/src/mtm2/truck/controls.rs
+@@ -7,7 +7,7 @@
+ //! - With automatic shifting, braking while stopped or rolling backwards selects Reverse and the brake key then
+ //!   drives; accelerating in Reverse selects first gear again. In a drag race this waits until the truck has passed
+ //!   more than 3 course segments.
+-//! - Without automatic shifting, releasing the accelerator leaves the throttle where it is (only braking clears it).
++//! - Local fix: manual shifting also ramps throttle down when the accelerator is released.
+ //! - Steering keeps the shaped angle s. Each frame the linear angle 0.45 · (|s| / 0.45)^(1/e) is recovered with the
+ //!   previous exponent, moved by dt′ while a turn key is held (and back towards 0 at 4 × dt′ when not), clamped to
+ //!   ±0.45, and shaped again: s = sign · 0.45 · (|lin| / 0.45)^e, e = (1 + 0.25 · response) · clamp(|v_fwd| · 0.025,
+@@ -45,6 +45,9 @@ pub struct ControlState {
+     pub throttle: f64,
+     pub brake_front: f64,
+     pub brake_rear: f64,
++    /// Experimental local MTM handbrake, independent of the service brake.
++    pub handbrake: bool,
++    pub mtm_physics_enhancements: bool,
+     /// Front steering angle, rad (positive right).
+     pub steer: f64,
+     pub rear_steer: f64,
+@@ -99,6 +102,8 @@ pub fn create_control_state(gear: i32) -> ControlState {
+         throttle: 0.0,
+         brake_front: 0.0,
+         brake_rear: 0.0,
++        handbrake: false,
++        mtm_physics_enhancements: true,
+         steer: 0.0,
+         rear_steer: 0.0,
+         gear,
+@@ -123,7 +128,7 @@ pub fn apply_keyboard(c: &mut ControlState, keys: &KeyInput, ctx: &ControlContex
+         c.brake_front = 0.0;
+         c.brake_rear = 0.0;
+         c.throttle = min(1.0, c.throttle + up);
+-    } else if c.gear != gear::REVERSE && ctx.auto_shift && c.throttle != 0.0 {
++    } else if (!ctx.auto_shift || c.gear != gear::REVERSE) && c.throttle != 0.0 {
+         c.throttle = max(0.0, c.throttle - down);
+     }
+ 
+diff --git a/vendor/openphotex/openphotex-sim/src/mtm2/truck/drivetrain.rs b/vendor/openphotex/openphotex-sim/src/mtm2/truck/drivetrain.rs
+index ff2cb9d..403f5a3 100644
+--- a/vendor/openphotex/openphotex-sim/src/mtm2/truck/drivetrain.rs
++++ b/vendor/openphotex/openphotex-sim/src/mtm2/truck/drivetrain.rs
+@@ -118,8 +118,8 @@ pub struct GearboxContext {
+ }
+ 
+ /// The gearbox step (0x477520). Automatic: up above 7000 rpm from first or second, down below 3500 rpm from second
+-/// or third; requests are ignored. Manual: up to third, down from second or third at any speed, down from Neutral or
+-/// Reverse only when not rolling forward. Park holds both brakes on. With `auto_override` (optional handling, not the
++/// or third; requests are ignored. Manual: forward, Neutral and Reverse may be selected at any speed.
++/// Park requires a stopped truck. Park holds both brakes on. With `auto_override` (optional handling, not the
+ /// game's) a request in automatic is taken as the manual box would, then the gear holds (`shift_hold`) until the
+ /// engine reaches its redline (up) or falls under the downshift rpm (down).
+ pub fn step_gearbox(b: &mut ControlState, ctx: &GearboxContext) {
+@@ -140,7 +140,12 @@ pub fn step_gearbox(b: &mut ControlState, ctx: &GearboxContext) {
+     let down = if auto_shift {
+         rpm < ENGINE.downshift_rpm && b.gear >= gear::SECOND
+     } else {
+-        b.shift_request < 0 && (b.gear > gear::FIRST || (b.gear > gear::PARK && ctx.forward_speed <= 0.0))
++        b.shift_request < 0 && if ctx.auto_shift {
++            b.gear > gear::FIRST || (b.gear > gear::PARK && ctx.forward_speed <= 0.0)
++        } else {
++            let next = if ctx.drag_staging && b.gear == gear::NEUTRAL { gear::PARK } else { b.gear - 1 };
++            next > gear::PARK || (next == gear::PARK && ctx.forward_speed.abs() < 0.1)
++        }
+     };
+     if down {
+         b.gear = if ctx.drag_staging && b.gear == gear::NEUTRAL { gear::PARK } else { b.gear - 1 };
+diff --git a/vendor/openphotex/openphotex-sim/src/mtm2/truck/dynamics.rs b/vendor/openphotex/openphotex-sim/src/mtm2/truck/dynamics.rs
+index b5665ed..c60f261 100644
+--- a/vendor/openphotex/openphotex-sim/src/mtm2/truck/dynamics.rs
++++ b/vendor/openphotex/openphotex-sim/src/mtm2/truck/dynamics.rs
+@@ -235,7 +235,8 @@ pub fn step_truck(s: &mut Mtm2TruckState, p: &Mtm2TruckParams, ctx: &StepContext
+ 
+     for i in 0..4 {
+         let front = i < 2;
+-        let brake = if front { c.brake_front } else { c.brake_rear };
++        let locked = !front && c.handbrake && ctx.human;
++        let brake = if locked { 1.0 } else if front { c.brake_front } else { c.brake_rear };
+         if !s.tires[i].on_ground {
+             // In the air the engine winds towards the wheel's spin or the throttle (§5.2).
+             let t = &mut s.tires[i];
+@@ -276,7 +277,21 @@ pub fn step_truck(s: &mut Mtm2TruckState, p: &Mtm2TruckParams, ctx: &StepContext
+         if s.rpm > ENGINE.max_rpm {
+             s.rpm = ENGINE.max_rpm;
+         }
+-        let torque = delivered_torque(s.rpm, c.throttle, &driver);
++        // During a powered manual reversal, the wheels slip instead of
++        // coupling engine rpm to road speed. Apply available reverse traction
++        // immediately, without changing normal reverse driving or handbraking.
++        let reverse_slip = ctx.human && !p.auto_shift && !c.handbrake
++            && brake == 0.0 && c.throttle > 0.0 && ratio < 0.0 && f.v_fwd > 0.0;
++        let torque_rpm = if reverse_slip { s.rpm.min(4000.0) } else { s.rpm };
++        // Human launch assist: fade smoothly to zero at 15 mph, without
++        // affecting powered reversals, braking, or AI trucks.
++        let launch = if c.mtm_physics_enhancements && ctx.human && !c.handbrake && brake == 0.0
++            && ratio != 0.0 && ratio * f.v_fwd >= 0.0
++        {
++            (1.0 - speed / (1.5 * MPH_10)).clamp(0.0, 1.0)
++        } else { 0.0 };
++        let torque = delivered_torque(torque_rpm, c.throttle, &driver)
++            * (1.0 + 0.30 * launch * c.throttle);
+         let split = if front { TRUCK.torque_split_front } else { TRUCK.torque_split_rear };
+         let mut drive = p.transfer_ratio * ratio * (torque / r) * split * 0.5;
+         // Static hold below 10 mph (§14.4).
+@@ -288,20 +303,82 @@ pub fn step_truck(s: &mut Mtm2TruckState, p: &Mtm2TruckParams, ctx: &StepContext
+             dd = hold_rule(dd, slope, hold);
+         }
+         let lim = 0.8 * grip;
++        // Excess requested drive above the contact limit accelerates the
++        // rear wheel rather than adding fictitious body thrust.
++        let launch_excess = if !front && launch > 0.0 && c.throttle > 0.0 {
++            ((drive + dd) * ratio.signum() - lim).max(0.0)
++        } else { 0.0 };
+         if drive + dd > lim {
+             drive -= drive + dd - lim;
+         }
+         if drive + dd < -lim {
+             drive -= drive + dd + lim;
+         }
+-        let ff = drive + dd;
++        // A locked rear wheel receives no engine drive; sliding friction opposes motion.
++        let ff = if locked { dd.clamp(-lim, lim) } else { drive + dd };
+         ground_f[i] = [f.sd * ff, 0.0, f.cd * ff];
+         let t = &mut s.tires[i];
+-        t.spin = f.v_fwd / r;
++        // Manual direction changes: the driven wheels can spin against the
++        // truck's momentum. Keep the original traction-limited body force.
++        // The existing handbrake takes priority and is unchanged.
++        let previous_spin = t.spin;
++        t.spin = if locked {
++            0.0
++        } else if ctx.human && !p.auto_shift && !c.handbrake && brake == 0.0
++            && c.throttle > 0.0 && ratio != 0.0
++        {
++            let driven_spin = s.rpm * TWO_PI / (ratio * p.transfer_ratio * 60.0)
++                * c.throttle;
++            let road_spin = f.v_fwd / r;
++            // Preserve powered reversal spin through zero road speed, then
++            // blend naturally into rolling as road speed catches up.
++            let direction = ratio.signum();
++            let was_slipping = (previous_spin - road_spin) * direction > 0.01;
++            if ratio * f.v_fwd < 0.0 || was_slipping {
++                if !c.mtm_physics_enhancements {
++                    direction * (road_spin * direction).max(driven_spin * direction)
++                } else {
++                // Retain wheel momentum through the zero-speed crossing.
++                // Relax toward driven speed rather than snapping to idle RPM.
++                let retained = (previous_spin * direction).max(0.0)
++                    * (-2.0 * dt).exp();
++                // Keep a powered reversal spinning across standstill. The
++                // floor is strongest while moving against the selected gear,
++                // then fades over the first 5 mph in the selected direction.
++                // This changes wheel rotation only, not contact forces.
++                let reversal_fade = (1.0 - (s.bvel[2] * direction).max(0.0)
++                    / (0.5 * MPH_10)).clamp(0.0, 1.0);
++                let reversal_floor = 4000.0 * TWO_PI
++                    / (ratio.abs() * p.transfer_ratio * 60.0)
++                    * c.throttle * reversal_fade;
++                direction * (road_spin * direction)
++                    .max(driven_spin * direction)
++                    .max(retained)
++                    .max(reversal_floor)
++                }
++            } else {
++                road_spin
++            }
++        } else {
++            f.v_fwd / r
++        };
++        if !front && launch > 0.0 && c.throttle > 0.0 && !locked {
++            let direction = ratio.signum();
++            let road_spin = f.v_fwd / r;
++            // Approximate wheel inertia and slip relaxation; cap overspeed
++            // for a short launch chirp rather than an unlimited burnout.
++            let previous_slip = ((previous_spin - road_spin) * direction).max(0.0);
++            let slip = (previous_slip + launch_excess * r / 80.0 * dt)
++                * (-5.0 * dt).exp();
++            let slip = slip.min(12.0 * launch * c.throttle);
++            t.spin = direction * (t.spin * direction).max(road_spin * direction + slip);
++        }
+         t.angle = wrap_pi(t.angle + t.spin * dt);
+         if ctx.difficulty != difficulty::ROOKIE {
+             t.grip = max(0.0, t.grip * t.grip - ff * ff).sqrt();
+         }
++        // Keep only 15% of the remaining lateral grip on the locked rear axle.
++        if locked { t.grip *= 0.15; }
+     }
+ 
+     total_grip = s.tires.iter().fold(0.0, |a, t| a + t.grip);
