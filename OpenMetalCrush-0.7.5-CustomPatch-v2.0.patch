@@ -1,0 +1,3243 @@
+diff --git a/BUILD-WINDOWS.bat b/BUILD-WINDOWS.bat
+new file mode 100644
+index 0000000000000000000000000000000000000000..6248fbae1ab4b75fffe369c51e9685d689d48570
+--- /dev/null
++++ b/BUILD-WINDOWS.bat
+@@ -0,0 +1,19 @@
++@echo off
++setlocal
++cd /d "%~dp0"
++set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
++where cargo >nul 2>&1 || (echo Install Rust from https://rustup.rs/ first. & pause & exit /b 1)
++rustup target add x86_64-pc-windows-msvc || goto fail
++rem Use the original OpenMTM2 icon art, as the upstream release script does.
++set "OMC_WIN_ICON=%CD%\openmetalcrush.ico"
++if not exist "%OMC_WIN_ICON%" (
++    powershell -NoProfile -ExecutionPolicy Bypass -File "%CD%\tools\release\prepare-icon.ps1" || goto fail
++)
++cargo build --release --locked --target x86_64-pc-windows-msvc -p openmetalcrush || goto fail
++echo EXE: %CD%\target\x86_64-pc-windows-msvc\release\openmetalcrush.exe
++pause
++exit /b 0
++:fail
++echo Build failed. Check the errors above.
++pause
++exit /b 1
+diff --git a/Cargo.lock b/Cargo.lock
+index eb235c8dfcfcf5f32c13eb93a054c4b58c439dd4..1fe13c945fde15ccda41c56073c810849cd8acf9 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2205,6 +2205,7 @@ dependencies = [
+  "omc-rules",
+  "openphotex-sim",
+  "pollster",
++ "rayon",
+  "serde_json",
+  "wgpu",
+ ]
+diff --git a/crates/omc-assets/src/pod_set.rs b/crates/omc-assets/src/pod_set.rs
+index 7e9a34be5c124d1f383e7e5d0ccd6c56182dd9a6..659e4c0765b1806f060cd8f2206700e514bc1a3f 100644
+--- a/crates/omc-assets/src/pod_set.rs
++++ b/crates/omc-assets/src/pod_set.rs
+@@ -81,6 +81,8 @@ pub struct PodSet {
+     first: Option<String>,
+     /// Every visible entry once, in lookup order (`palette-resolver.js` `mergedArchive`), made when first asked for.
+     merged: Arc<OnceLock<PodArchive>>,
++    /// Winning directory entry per path, built lazily and shared by clones of this view.
++    lookup: Arc<OnceLock<HashMap<String, (usize, usize)>>>,
+ }
+ 
+ /// A path found: the mount that wins it and its entry there.
+@@ -123,7 +125,7 @@ impl PodSet {
+         if let Some(f) = &first {
+             order = split(order, &|t| &t.mount.name == f);
+         }
+-        Self { tables, order: Arc::new(order), family, game, first, merged: Arc::new(OnceLock::new()) }
++        Self { tables, order: Arc::new(order), family, game, first, merged: Arc::new(OnceLock::new()), lookup: Arc::new(OnceLock::new()) }
+     }
+ 
+     /// The view's entries as one archive: each visible path once, the entry of the mount that wins it, in lookup
+@@ -186,10 +188,20 @@ impl PodSet {
+     /// The mount and entry that win `path`.
+     pub fn find(&self, path: &str) -> Option<Hit<'_>> {
+         let key = normalize_pod_path(path);
+-        self.order.iter().find_map(|&i| {
+-            let t = &self.tables[i];
+-            t.by_path.get(&key).map(|&e| Hit { mount: &t.mount, entry: &t.mount.archive.entries[e], path: key.clone() })
+-        })
++        let lookup = self.lookup.get_or_init(|| {
++            let mut lookup = HashMap::new();
++            for &i in self.order.iter() {
++                for (path, &e) in &self.tables[i].by_path {
++                    if !lookup.contains_key(path) {
++                        lookup.insert(path.clone(), (i, e));
++                    }
++                }
++            }
++            lookup
++        });
++        let &(i, e) = lookup.get(&key)?;
++        let t = &self.tables[i];
++        Some(Hit { mount: &t.mount, entry: &t.mount.archive.entries[e], path: key })
+     }
+ 
+     /// The bytes of `path`, `None` when no mount has it.
+diff --git a/crates/omc-assets/src/terrain_mesh.rs b/crates/omc-assets/src/terrain_mesh.rs
+index 0a0d10d9e53f6f32c0635b9ade6f626a82d4ced6..cd9f223aeded4ff5c6170fc3e64d43e3570241fe 100644
+--- a/crates/omc-assets/src/terrain_mesh.rs
++++ b/crates/omc-assets/src/terrain_mesh.rs
+@@ -216,47 +216,45 @@ pub fn build_tile_stack(images: &[Option<&TileImage>], side: usize, smooth: bool
+     let slots = images.len().max(1);
+     let layer = side * side * 4;
+     let mut data = vec![0u8; layer * slots];
+-    data.par_chunks_mut(layer).enumerate().for_each(|(s, out)| {
++    // Split by rows so even a stack with few large layers can use the worker pool.
++    data.par_chunks_mut(side * 4).with_min_len(8).enumerate().for_each(|(row, out)| {
++        let (s, y) = (row / side, row % side);
+         let Some(image) = images.get(s).copied().flatten() else {
+-            for y in 0..side {
+-                for x in 0..side {
+-                    let d = (y * side + x) * 4;
+-                    let v = if ((x >> 3) ^ (y >> 3)) & 1 != 0 { 150 } else { 100 };
+-                    out[d..d + 4].copy_from_slice(&[v, v, v, 255]);
+-                }
++            for x in 0..side {
++                let d = x * 4;
++                let v = if ((x >> 3) ^ (y >> 3)) & 1 != 0 { 150 } else { 100 };
++                out[d..d + 4].copy_from_slice(&[v, v, v, 255]);
+             }
+             return;
+         };
+         let (w, h) = (image.width, image.height);
+         let step = w as f64 / side as f64;
+-        for y in 0..side {
+-            for x in 0..side {
+-                let d = (y * side + x) * 4;
+-                if step > 1.0 {
+-                    // Box filter: the mean of the image texels under this one.
+-                    let n = (crate::model::js_round(step) as usize).max(1);
+-                    let (x0, y0) = ((x as f64 * step).floor() as usize, (y as f64 * step).floor() as usize);
+-                    let mut sum = [0u32; 3];
+-                    for j in 0..n {
+-                        for i in 0..n {
+-                            let o = ((y0 + j).min(h - 1) * w + (x0 + i).min(w - 1)) * 4;
+-                            for (c, v) in sum.iter_mut().enumerate() {
+-                                *v += image.rgba[o + c] as u32;
+-                            }
++        for x in 0..side {
++            let d = x * 4;
++            if step > 1.0 {
++                // Box filter: the mean of the image texels under this one.
++                let n = (crate::model::js_round(step) as usize).max(1);
++                let (x0, y0) = ((x as f64 * step).floor() as usize, (y as f64 * step).floor() as usize);
++                let mut sum = [0u32; 3];
++                for j in 0..n {
++                    for i in 0..n {
++                        let o = ((y0 + j).min(h - 1) * w + (x0 + i).min(w - 1)) * 4;
++                        for (c, v) in sum.iter_mut().enumerate() {
++                            *v += image.rgba[o + c] as u32;
+                         }
+                     }
+-                    // A Uint8Array takes the mean's whole part.
+-                    for c in 0..3 {
+-                        out[d + c] = (sum[c] / (n * n) as u32) as u8;
+-                    }
+-                } else if smooth && step < 1.0 {
+-                    sample_bilinear(image, (x as f64 + 0.5) * step - 0.5, (y as f64 + 0.5) * step - 0.5, out, d);
+-                } else {
+-                    let o = (((y as f64 * step).floor() as usize).min(h - 1) * w + ((x as f64 * step).floor() as usize).min(w - 1)) * 4;
+-                    out[d..d + 3].copy_from_slice(&image.rgba[o..o + 3]);
+                 }
+-                out[d + 3] = 255;
++                // A Uint8Array takes the mean's whole part.
++                for c in 0..3 {
++                    out[d + c] = (sum[c] / (n * n) as u32) as u8;
++                }
++            } else if smooth && step < 1.0 {
++                sample_bilinear(image, (x as f64 + 0.5) * step - 0.5, (y as f64 + 0.5) * step - 0.5, out, d);
++            } else {
++                let o = (((y as f64 * step).floor() as usize).min(h - 1) * w + ((x as f64 * step).floor() as usize).min(w - 1)) * 4;
++                out[d..d + 3].copy_from_slice(&image.rgba[o..o + 3]);
+             }
++            out[d + 3] = 255;
+         }
+     });
+     TileStack { side: side as u32, slots: slots as u32, data }
+diff --git a/crates/omc-render/Cargo.toml b/crates/omc-render/Cargo.toml
+index 54ec9373d64b11be30f9815cf49b65ade1d66b2f..29d3e9d5032baacd37b3dcd94f885738dce3e611 100644
+--- a/crates/omc-render/Cargo.toml
++++ b/crates/omc-render/Cargo.toml
+@@ -18,6 +18,7 @@ naga_oil = { workspace = true }
+ egui = { workspace = true }
+ egui-wgpu = { workspace = true }
+ glam.workspace = true
++rayon.workspace = true
+ bytemuck.workspace = true
+ serde_json = "1"
+ pollster.workspace = true
+diff --git a/crates/omc-render/src/forest.rs b/crates/omc-render/src/forest.rs
+index df004082c0641ffd6621000718300e6b54754b04..b120059ab8bc6b176c8e366960fc20d4069986de 100644
+--- a/crates/omc-render/src/forest.rs
++++ b/crates/omc-render/src/forest.rs
+@@ -157,6 +157,7 @@ pub struct Forest {
+     runs: Vec<ForestRun>,
+     /// Each chunk's shift now (scene x, z), whether it is drawn, and whether it was near.
+     now: Vec<([f32; 2], bool, bool)>,
++    shift_upload: Vec<[f32; 4]>,
+     world_ft: f32,
+     wraps: bool,
+     pub bytes: u64,
+@@ -256,6 +257,7 @@ impl Forest {
+             draws,
+             runs,
+             now: vec![([f32::NAN; 2], false, false); n],
++            shift_upload: Vec::new(),
+             world_ft: if scene.world_ft > 0.0 { scene.world_ft } else { 8192.0 },
+             wraps: scene.wraps,
+             bytes: (n * 16 + 16) as u64,
+@@ -268,6 +270,8 @@ impl Forest {
+         let (ex, ez) = (eye[0], eye[2]);
+         let half = FOREST_CHUNK_FT / 2.0;
+         let mut moved = false;
++        self.shift_upload.clear();
++        let mut first = 0usize;
+         for (k, c) in self.runs.iter().enumerate() {
+             let [x, z] = c.centre;
+             let shift = if self.wraps { block_shift(x, z, ex, ez, self.world_ft) } else { [0.0, 0.0] };
+@@ -275,12 +279,20 @@ impl Forest {
+             let (was, shown, was_near) = self.now[k];
+             let (visible, near) = chunk_shown(c.lod, edge, was_near);
+             if was != shift {
+-                q.write_buffer(&self.shifts, k as u64 * 16, bytemuck::cast_slice(&[shift[0], shift[1], 0.0, 0.0]));
++                if !self.shift_upload.is_empty() && first + self.shift_upload.len() != k {
++                    q.write_buffer(&self.shifts, first as u64 * 16, bytemuck::cast_slice(&self.shift_upload));
++                    self.shift_upload.clear();
++                }
++                if self.shift_upload.is_empty() { first = k; }
++                self.shift_upload.push([shift[0], shift[1], 0.0, 0.0]);
+                 moved = true;
+             }
+             moved |= shown != visible;
+             self.now[k] = (shift, visible, near);
+         }
++        if !self.shift_upload.is_empty() {
++            q.write_buffer(&self.shifts, first as u64 * 16, bytemuck::cast_slice(&self.shift_upload));
++        }
+         moved
+     }
+ 
+diff --git a/crates/omc-render/src/keyframed.rs b/crates/omc-render/src/keyframed.rs
+index 6736e77f3bc944b91f3d756a5001e5d20b383258..7635413706c70856745a4829eef2f7f876f8c28c 100644
+--- a/crates/omc-render/src/keyframed.rs
++++ b/crates/omc-render/src/keyframed.rs
+@@ -128,6 +128,7 @@ pub struct Keyframed {
+     groups: Vec<Group>,
+     pipeline: wgpu::ComputePipeline,
+     poses: wgpu::Buffer,
++    pose_upload: Vec<u8>,
+     time: f64,
+     clock: Option<f64>,
+     crush: Vec<f64>,
+@@ -223,7 +224,8 @@ impl Keyframed {
+             })
+             .collect::<Vec<_>>();
+         let bytes = (data.len() * 16) as u64 + groups.len() as u64 * POSE_STRIDE;
+-        Ok(Some(Keyframed { groups, pipeline, poses, time: 0.0, clock: None, crush: Vec::new(), due: false, bytes }))
++        let pose_upload = vec![0; groups.len() * POSE_STRIDE as usize];
++        Ok(Some(Keyframed { groups, pipeline, poses, pose_upload, time: 0.0, clock: None, crush: Vec::new(), due: false, bytes }))
+     }
+ 
+     /// The world's clock moves on by `dt` (`updateTrackWorld`: `animationTime += dt`); `clock` the session's race clock
+@@ -253,12 +255,12 @@ impl Keyframed {
+             }
+         }
+         if changed {
+-            let mut bytes = vec![0u8; self.groups.len() * POSE_STRIDE as usize];
++            let bytes = &mut self.pose_upload;
+             for (k, g) in self.groups.iter().enumerate() {
+                 let at = k * POSE_STRIDE as usize;
+                 bytes[at..at + std::mem::size_of::<PoseGpu>()].copy_from_slice(bytemuck::bytes_of(&g.gpu));
+             }
+-            q.write_buffer(&self.poses, 0, &bytes);
++            q.write_buffer(&self.poses, 0, bytes);
+         }
+         self.due = changed;
+         changed
+diff --git a/crates/omc-render/src/occlusion.rs b/crates/omc-render/src/occlusion.rs
+index f2ae7d782168d619838658d663b84f2cc3cd287a..0c5d71bdf81230672b5306cab509c319a3d8273d 100644
+--- a/crates/omc-render/src/occlusion.rs
++++ b/crates/omc-render/src/occlusion.rs
+@@ -24,6 +24,7 @@
+ //! box is where it stood.
+ 
+ use glam::{Mat4, Vec3, Vec4};
++use rayon::prelude::*;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::Arc;
+ 
+@@ -60,13 +61,14 @@ struct Item {
+ #[derive(Debug, Clone, Copy)]
+ pub struct Frustum {
+     planes: [Vec4; 6],
++    abs_normals: [Vec3; 6],
+ }
+ 
+ impl Frustum {
+     pub fn new(view_proj: &Mat4) -> Frustum {
+         let r = |i: usize| view_proj.row(i);
+         let planes = [r(3) + r(0), r(3) - r(0), r(3) + r(1), r(3) - r(1), r(2), r(3) - r(2)].map(|p| p / p.truncate().length().max(1e-12));
+-        Frustum { planes }
++        Frustum { abs_normals: planes.map(|p| p.truncate().abs()), planes }
+     }
+ 
+     /// `intersectsSphere`.
+@@ -77,9 +79,8 @@ impl Frustum {
+     /// Whether a box (its middle and half its size) is not wholly outside any one plane (`intersectsBox`): the corner
+     /// furthest along each plane's normal is tested.
+     pub fn meets_box(&self, centre: Vec3, half: Vec3) -> bool {
+-        self.planes.iter().all(|p| {
+-            let n = p.truncate();
+-            n.dot(centre) + n.abs().dot(half) + p.w >= 0.0
++        self.planes.iter().zip(&self.abs_normals).all(|(p, abs_n)| {
++            p.truncate().dot(centre) + abs_n.dot(half) + p.w >= 0.0
+         })
+     }
+ }
+@@ -89,11 +90,12 @@ impl Frustum {
+ pub struct Watch {
+     items: Vec<Item>,
+     frame: u64,
++    visibility: Vec<(bool, Option<Bounds>)>,
+ }
+ 
+ impl Watch {
+     pub fn new(count: usize) -> Watch {
+-        Watch { items: vec![Item::default(); count], frame: 0 }
++        Watch { items: vec![Item::default(); count], frame: 0, visibility: Vec::new() }
+     }
+ 
+     pub fn len(&self) -> usize {
+@@ -127,35 +129,43 @@ impl Watch {
+     /// Before the race camera's picture (`prepare`): which items are in view (their box in the world as `bounds(i)`, None
+     /// while not drawn at all), which of those are left out, and which are asked (pushed onto `ask` with their boxes,
+     /// grown by the margin, up to `max_ask`). Returns how many are left out.
+-    pub fn prepare(&mut self, frustum: &Frustum, eye: Vec3, bounds: &dyn Fn(usize) -> Option<Bounds>, ask: &mut Vec<(u32, Bounds)>, max_ask: usize) -> usize {
++    pub fn prepare(&mut self, frustum: &Frustum, eye: Vec3, bounds: &(dyn Fn(usize) -> Option<Bounds> + Sync), ask: &mut Vec<(u32, Bounds)>, max_ask: usize) -> usize {
+         self.prepare_culled(frustum, eye, bounds, &|_| false, ask, max_ask)
+     }
+ 
+     /// `prepare`, and the items `cull(i)` allows are left out while their box is wholly outside the view (counted in the
+     /// return). Such an item is out of view for the watching too: when it comes back it is drawn until its box has been
+     /// hidden anew, so nothing learnt while it was outside leaves it out at the edge of the picture.
+-    pub fn prepare_culled(&mut self, frustum: &Frustum, eye: Vec3, bounds: &dyn Fn(usize) -> Option<Bounds>, cull: &dyn Fn(usize) -> bool, ask: &mut Vec<(u32, Bounds)>, max_ask: usize) -> usize {
++    pub fn prepare_culled(&mut self, frustum: &Frustum, eye: Vec3, bounds: &(dyn Fn(usize) -> Option<Bounds> + Sync), cull: &(dyn Fn(usize) -> bool + Sync), ask: &mut Vec<(u32, Bounds)>, max_ask: usize) -> usize {
+         self.frame += 1;
+         let frame = self.frame;
+         let mut left_out = 0;
++        // Geometry is independent per item. Keep query selection and history updates in index order.
++        let classify = |i: usize| {
++            let Some((c, h)) = bounds(i) else { return (false, None) };
++            let (c, h) = (Vec3::from(c), Vec3::from(h) + Vec3::splat(MARGIN_FT));
++            let inside = ((eye - c).abs() - (h + Vec3::splat(2.0))).max_element() < 0.0;
++            if !inside && cull(i) && !frustum.meets_box(c, h) {
++                return (true, None);
++            }
++            let visible = !inside && frustum.meets_sphere(c, h.length());
++            (false, visible.then(|| (c.to_array(), h.to_array())))
++        };
++        let parallel = self.items.len() >= 4096 && rayon::current_num_threads() > 1;
++        if parallel {
++            (0..self.items.len()).into_par_iter().with_min_len(512).map(&classify).collect_into_vec(&mut self.visibility);
++        }
+         for (i, t) in self.items.iter_mut().enumerate() {
+-            t.outside = false;
+-            let in_view = bounds(i).is_some_and(|(c, h)| {
+-                let (c, h) = (Vec3::from(c), Vec3::from(h) + Vec3::splat(MARGIN_FT));
+-                // The eye in the box: it is about the eye, and no answer could say it is hidden.
+-                let inside = ((eye - c).abs() - (h + Vec3::splat(2.0))).max_element() < 0.0;
+-                if !inside && cull(i) && !frustum.meets_box(c, h) {
+-                    t.outside = true;
+-                    return false;
+-                }
+-                let in_view = !inside && frustum.meets_sphere(c, h.length());
+-                if in_view && !t.pending && ask.len() < max_ask {
+-                    ask.push((i as u32, (c.to_array(), h.to_array())));
++            let (outside, visible) = if parallel { self.visibility[i] } else { classify(i) };
++            t.outside = outside;
++            let in_view = visible.is_some();
++            if let Some(b) = visible {
++                if !t.pending && ask.len() < max_ask {
++                    ask.push((i as u32, b));
+                     t.pending = true;
+                     t.asked = frame;
+                 }
+-                in_view
+-            });
++            }
+             if !in_view {
+                 // Out of view, or not drawn at all: when it comes back it is drawn until its box has been hidden anew.
+                 t.hidden = false;
+@@ -246,6 +256,7 @@ pub struct Occlusion {
+     ring: Vec<Slot>,
+     next: usize,
+     asking: Vec<(u32, Bounds)>,
++    box_upload: Vec<[f32; 8]>,
+     /// The placed models' indirect draws: per copy, per static draw, `DrawIndexedIndirectArgs`; `draws_of[j]` the static
+     /// draws of watched model `j`, `counts[s]` each one's instances.
+     pub args: wgpu::Buffer,
+@@ -363,6 +374,7 @@ impl Occlusion {
+             ring,
+             next: 0,
+             asking: Vec::new(),
++            box_upload: Vec::new(),
+             args,
+             draws_of: (0..models).map(|j| watched.iter().enumerate().filter(|(_, w)| **w == Some(j)).map(|(s, _)| s).collect()).collect(),
+             counts: statics.iter().map(|s| s.instance_count).collect(),
+@@ -410,7 +422,7 @@ impl Occlusion {
+     /// back), those asked this frame (written for the GPU). `copies` are the frame's world copies (scene offsets, w 1
+     /// when drawn), `drawn(copy)` whether a copy's solid bundle is the culled one, `chunk_drawn(c, k)` whether a chunk is
+     /// drawn at all. Returns the frame's questions, or None.
+-    pub fn prepare(&mut self, q: &wgpu::Queue, view_proj: &Mat4, eye: Vec3, copies: &[[f32; 4]; 9], drawn: &dyn Fn(usize) -> bool, chunk_drawn: &dyn Fn(usize, usize) -> bool) -> Option<Asking> {
++    pub fn prepare(&mut self, q: &wgpu::Queue, view_proj: &Mat4, eye: Vec3, copies: &[[f32; 4]; 9], drawn: &(dyn Fn(usize) -> bool + Sync), chunk_drawn: &(dyn Fn(usize, usize) -> bool + Sync)) -> Option<Asking> {
+         self.asking.clear();
+         let slot = (!self.ring[self.next].busy).then_some(self.next);
+         if !self.active && self.was_active {
+@@ -473,8 +485,9 @@ impl Occlusion {
+         }
+         let out = match (slot, asking.is_empty()) {
+             (Some(k), false) => {
+-                let data: Vec<[f32; 8]> = asking.iter().map(|(_, (c, h))| [c[0], c[1], c[2], 0.0, h[0], h[1], h[2], 0.0]).collect();
+-                q.write_buffer(&self.box_buf, 0, bytemuck::cast_slice(&data));
++                self.box_upload.clear();
++                self.box_upload.extend(asking.iter().map(|(_, (c, h))| [c[0], c[1], c[2], 0.0, h[0], h[1], h[2], 0.0]));
++                q.write_buffer(&self.box_buf, 0, bytemuck::cast_slice(&self.box_upload));
+                 let r = &mut self.ring[k];
+                 r.items.clear();
+                 r.items.extend(asking.iter().map(|(i, _)| *i));
+@@ -581,6 +594,22 @@ mod tests {
+         (Frustum::new(&vp), eye)
+     }
+ 
++    #[test]
++    fn parallel_visibility_keeps_serial_query_order() {
++        let (f, eye) = looking_down_z();
++        let bounds = |i: usize| Some(([((i % 17) as f32 - 8.0) * 20.0, 0.0, if i % 3 == 0 { -100.0 } else { 100.0 }], [1.0; 3]));
++        let run = |threads| {
++            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
++                let mut w = Watch::new(8192);
++                let mut ask = Vec::new();
++                let count = w.prepare_culled(&f, eye, &bounds, &|i| i % 5 != 0, &mut ask, 128);
++                let states: Vec<_> = (0..w.len()).map(|i| w.left_out(i)).collect();
++                (count, ask, states)
++            })
++        };
++        assert_eq!(run(1), run(4));
++    }
++
+     #[test]
+     fn a_box_is_left_out_after_two_hidden_answers_and_back_after_one_seen() {
+         let (f, eye) = looking_down_z();
+diff --git a/crates/omc-render/src/renderer.rs b/crates/omc-render/src/renderer.rs
+index 370e0e3fc034461880f315104111afd383639e5c..dbf400dd93f21dfd623a57c7f78a3c7d8557afc3 100644
+--- a/crates/omc-render/src/renderer.rs
++++ b/crates/omc-render/src/renderer.rs
+@@ -165,6 +165,7 @@ pub struct RaceDraw<'a> {
+     /// is summed at each lit point, put out or not; none while none is lit. Drawn only where the race's pipelines have
+     /// them (`RenderVisuals::pools`).
+     pub pools: &'a [PoolLight],
++    pub rear_pools: &'a [PoolLight],
+     /// The classic look's ground is lit (weather-scene.js `set`: its lit twin in the weathers that light the lamps).
+     pub ground_lit: bool,
+     /// Time Attack's see-through ghost truck (race.js `ghostTruck`), drawn with the extension scene's pipeline.
+@@ -280,6 +281,7 @@ pub struct PoolLight {
+ /// lamp lit and the shift light.
+ #[derive(Debug, Clone, Copy, PartialEq)]
+ pub struct CockpitDraw {
++    pub instruments_on: bool,
+     pub cockpit: usize,
+     pub truck: usize,
+     pub turns: [([f32; 3], f32); 4],
+@@ -496,6 +498,8 @@ struct LoadedHeli {
+ 
+ /// A loaded 3D cockpit: its cab's, moving parts' (with each pivot in the body's scene frame) and lamps' draws.
+ struct LoadedCockpit {
++    lit_cab: Vec<Draw>,
++    lit_needles: [Option<Vec<Draw>>; 2],
+     cab: Vec<Draw>,
+     parts: [Option<(Vec<Draw>, Vec3)>; 4],
+     gear_lamps: [Vec<Draw>; 6],
+@@ -2140,6 +2144,8 @@ impl Renderer {
+             .iter()
+             .map(|c| LoadedCockpit {
+                 cab: geo.add(&c.cab),
++                lit_cab: geo.add(&c.lit_cab),
++                lit_needles: std::array::from_fn(|i| c.lit_needles[i].as_ref().map(|m| geo.add(m))),
+                 parts: std::array::from_fn(|i| c.parts[i].as_ref().map(|(m, p)| (geo.add(m), Vec3::new(p[0] as f32, p[1] as f32, -p[2] as f32)))),
+                 gear_lamps: std::array::from_fn(|i| geo.add(&c.gear_lamps[i])),
+                 shift_light: geo.add(&c.shift_light),
+@@ -2823,7 +2829,7 @@ impl Renderer {
+         };
+         // The lights on the ground, where the race's pipelines sum them (`RenderVisuals::pools`): the headlights' pools,
+         // the gantry's light and the track lights' nearest pools.
+-        let pools: Vec<PoolLight> = f.race.pools.iter().copied().chain(gantry.light).chain(crate::track_lights::pools(&track_lights)).collect();
++        let pools: Vec<PoolLight> = f.race.pools.iter().copied().chain(gantry.light).chain(crate::track_lights::pools(&track_lights)).chain(f.race.rear_pools.iter().copied()).collect();
+         let pool_u = pool_uniform(if self.visuals.pools { &pools } else { &[] }, self.visuals.pools && f.race.ground_lit);
+         let mut u = ViewUniform {
+             view_proj: (drawn_proj * view).to_cols_array(),
+@@ -3021,11 +3027,11 @@ impl Renderer {
+                     self.queue.write_buffer(&t.instances, ms.slot as u64 * stride, bytemuck::bytes_of(&model.to_cols_array()));
+                 }
+             }
+-            let poses: Vec<TruckPose> = f.trucks.iter().map(|d| d.pose).collect();
+-            if poses.len() != frames.trucks.len() || poses.iter().zip(&frames.trucks).any(|(a, b)| !poses_close(a, b)) {
++            if f.trucks.len() != frames.trucks.len() || f.trucks.iter().zip(&frames.trucks).any(|(a, b)| !poses_close(&a.pose, b)) {
+                 cast_moved = true;
+             }
+-            frames.trucks = poses;
++            frames.trucks.clear();
++            frames.trucks.extend(f.trucks.iter().map(|d| d.pose));
+             let mut inst: Vec<Instance> = Vec::with_capacity(f.trucks.len() * TRUCK_SLOTS);
+             let mut glows: Vec<(Mat4, f32, &Vec<Draw>)> = Vec::new();
+             for (k_truck, d) in f.trucks.iter().take(t.truck_capacity / TRUCK_SLOTS).enumerate() {
+@@ -3155,16 +3161,21 @@ impl Renderer {
+                     inst.push(Instance { model: m.to_cols_array(), info: [2, 0, 0, 0] });
+                     (slot, draws)
+                 }
+-                let mut placed: Vec<(u32, &[Draw])> = vec![add(body, &lc.cab, &mut inst)];
++                let mut placed: Vec<(u32, &[Draw])> = vec![add(body, if cd.instruments_on { &lc.lit_cab } else { &lc.cab }, &mut inst)];
++                // Cockpit instances have no truck grime. Its unused y word carries the selected PRN123 row (1..6).
++                inst[placed[0].0 as usize].info[1] = cd.gear_lamp.filter(|&k| k < 6).map_or(0, |k| k as u32 + 1);
+                 for (k, part) in lc.parts.iter().enumerate() {
+                     if let Some((draws, pivot)) = part {
+                         let (axis, angle) = cd.turns[k];
+                         let turn = Quat::from_axis_angle(Vec3::from(axis).normalize_or(Vec3::Y), angle);
++                        let draws = if cd.instruments_on { lc.lit_needles.get(k).and_then(|m| m.as_ref()).unwrap_or(draws) } else { draws };
+                         placed.push(add(body * Mat4::from_rotation_translation(turn, *pivot), draws, &mut inst));
+                     }
+                 }
+-                if let Some(l) = cd.gear_lamp.and_then(|k| lc.gear_lamps.get(k)) {
+-                    placed.push(add(body, l, &mut inst));
++                // The stock plate is recoloured in its own material. Custom cockpits can still draw a separate lamp.
++                let cab_slot = placed[0].0;
++                if let Some(lamp) = cd.gear_lamp.and_then(|k| lc.gear_lamps.get(k)) {
++                    placed.push((cab_slot, lamp));
+                 }
+                 if cd.shift_light {
+                     placed.push(add(body, &lc.shift_light, &mut inst));
+@@ -3250,7 +3261,8 @@ impl Renderer {
+                 if let (Some((at, dir, intensity)), Some(beam)) = (l.beam, lamp.beam) {
+                     if l.rich {
+                         // The eye the shaft is aimed at is the frame's camera's, the mirror's too (`aimShaft`).
+-                        shaft_verts.extend(crate::glow::shaft(body, scene_local(at), scene_local(dir), &beam, eye, l.tone.map(|c| c * intensity)));
++                        let beam = crate::scene::Beam { rim: beam.base + (beam.rim - beam.base).max(0.0) * 1.5, ..beam };
++                        shaft_verts.extend(crate::glow::shaft(body, scene_local(at), scene_local(dir), &beam, eye, l.tone.map(|c| c * intensity)).into_iter().map(|mut v| { v.shape[3] += 2.0; v }));
+                     } else if let Some(fuzz) = beam.fuzz {
+                         let verts = crate::glow::beam_cone(body, scene_local(at), scene_local(dir), &beam, intensity);
+                         crate::glow::push_run(&mut beam_runs, &mut beam_verts, fuzz.array as usize + 1, &verts);
+@@ -4599,11 +4611,12 @@ pub(crate) fn material_vertex(mat: &Material, pos: [f32; 3], uv: [f32; 2], norma
+     let color = std::array::from_fn(|k| ((vc[k] as u32 * mat.color[k] as u32) / 255) as u8);
+     // A layer is under 256 (track_scene.rs `MAX_LAYERS`): bits 8 to 15 hold the alpha test and the emissive light.
+     let layer = mat.texture.map(|t| t.layer).unwrap_or(0) & 0xff;
+-    let lamp = match mat.lamp {
++    // The fourth value in the lamp bits identifies the stock cockpit selector, not a start lamp.
++    let lamp = if mat.gear_selector { 3 } else { match mat.lamp {
+         None => 0,
+         Some(StartLamp::Red) => 1,
+         Some(StartLamp::Green) => 2,
+-    };
++    } };
+     let (lit, smooth) = match mat.lighting {
+         Lighting::Unlit => (0, 0),
+         Lighting::Flat => (1, 0),
+diff --git a/crates/omc-render/src/scene.rs b/crates/omc-render/src/scene.rs
+index 469c40c6575782587feee1f84dc7a1d1da12f40b..31ad6f11433bfa912f5d9e7e5fdfa7cc9f8c802b 100644
+--- a/crates/omc-render/src/scene.rs
++++ b/crates/omc-render/src/scene.rs
+@@ -66,6 +66,8 @@ pub struct Material {
+     pub double_sided: bool,
+     /// A start lamp: its colour follows the countdown.
+     pub lamp: Option<StartLamp>,
++    /// The stock 3D cockpit selector: recolour only the selected letter and circle in its original texture.
++    pub gear_selector: bool,
+     /// Alpha blended over what is behind, after the solid world, not writing depth (glass, lenses).
+     pub blended: bool,
+     pub lighting: Lighting,
+@@ -144,6 +146,7 @@ impl Default for Material {
+             cutout: false,
+             double_sided: false,
+             lamp: None,
++            gear_selector: false,
+             blended: false,
+             lighting: Lighting::Unlit,
+             depth_bias: false,
+@@ -297,6 +300,8 @@ pub struct Beam {
+ #[derive(Debug, Clone, Default)]
+ pub struct CockpitModel {
+     pub cab: SceneMesh,
++    pub lit_cab: SceneMesh,
++    pub lit_needles: [Option<SceneMesh>; 2],
+     pub parts: [Option<(SceneMesh, [f64; 3])>; 4],
+     pub gear_lamps: [SceneMesh; 6],
+     pub shift_light: SceneMesh,
+diff --git a/crates/omc-render/src/shaders/glow.wgsl b/crates/omc-render/src/shaders/glow.wgsl
+index 9e45df5003dc0c07bc8908813402d9c21e17de98..4d2da7a1ceb58e51951e3946c61d0dd97b3cd712 100644
+--- a/crates/omc-render/src/shaders/glow.wgsl
++++ b/crates/omc-render/src/shaders/glow.wgsl
+@@ -172,7 +172,10 @@ fn vs_shaft(v: ShaftIn) -> ShaftOut {
+ @fragment
+ fn fs_shaft(in: ShaftOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+     // From outside, the faces toward the eye are where a line of sight enters; from inside, the far ones where it leaves.
+-    if front == (in.shape.w > 0.5) {
++    // Truck shafts carry an extra flag in shape.w; track shafts retain their original profile.
++    let truck = in.shape.w >= 2.0;
++    let eye_inside = select(in.shape.w, in.shape.w - 2.0, truck) > 0.5;
++    if front == eye_inside {
+         discard;
+     }
+     let eye = in.eye;
+@@ -214,7 +217,9 @@ fn fs_shaft(in: ShaftOut, @builtin(front_facing) front: bool) -> @location(0) ve
+         let radius = near + widen * p.z;
+         let across = max(1.0 - dot(p.xy, p.xy) / (radius * radius), 0.0);
+         // Thinner as the beam spreads, and gone by its end.
+-        lit += across * across * pow(near / radius, 1.25) * (1.0 - smoothstep(0.25, 0.95, p.z / len)) * step(0.0, p.z);
++        let radial = select(across * across, across * across * across * across * across, truck);
++        let fade = select(1.0 - smoothstep(0.25, 0.95, p.z / len), 1.0 - smoothstep(0.0, 1.0, p.z / len), truck);
++        lit += radial * pow(near / radius, 1.25) * fade * step(0.0, p.z);
+     }
+     lit *= (t1 - t0) / f32(SHAFT_STEPS);
+     return vec4<f32>(srgb(in.tint * (rich_seen(in.world, in.clip.xy) * (1.0 - exp(-lit)))), 1.0);
+diff --git a/crates/omc-render/src/shaders/world.wgsl b/crates/omc-render/src/shaders/world.wgsl
+index fe70df70c101a0b6c2207c83320794ac4c8288a4..96684fcab6d45342c0bf15b695d6af35cfcb9000 100644
+--- a/crates/omc-render/src/shaders/world.wgsl
++++ b/crates/omc-render/src/shaders/world.wgsl
+@@ -288,13 +288,14 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
+     let cp3_nt = textureSample(art, art_sampler, in.uv, in.ext.x & 0xffu);
+     let cp3_ao = textureSample(art, art_sampler, in.uv, (in.ext.x >> 9u) & 0xffu).r;
+ #endif
+-    var c = textureSample(art, art_sampler, in.uv, layer) * in.color;
++    let texel = textureSample(art, art_sampler, in.uv, layer);
++    var c = texel * in.color;
+     let lamp = (in.flags >> 16u) & 3u;
+ #ifdef START_LAMPS
+     // "Truck lamps"' gantry (start-lamps.js): glass in a dark housing with a pale rim round each lamp, and a lit lamp
+     // hottest at its middle (`totalEmissiveRadiance`, added once the bar is lit).
+     var lamp_glow = vec3<f32>(0.0);
+-    if lamp != 0u {
++    if lamp == 1u || lamp == 2u {
+         let k = lamp - 1u;
+         let r = lamp_off(in.lamp_at, in.lamp_facing, lamp_bar(in.lamp_at, k));
+         let glass = 1.0 - smoothstep(0.9, 1.0, r);
+@@ -514,6 +515,28 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
+         return vec4<f32>(rgb * (1.0 - f), c.a);
+     }
+ #endif
++    // Recolour the stock CPD_SHIFT plate itself. No lamp mesh, transparency overlay or additive glow.
++    // The original 512-square art contains the six dark labels and circles at x=77..237;
++    // the lever slot, fasteners, grey plate and the other five rows are untouched.
++    if lamp == 3u && (in.inst_flags & 2u) != 0u && in.grime.x >= 1u && in.grime.x <= 6u {
++        let gear = in.grime.x;
++        let p = in.uv * 512.0;
++        let row_top = 35.0 + f32(gear - 1u) * 73.8;
++        if p.x >= 65.0 && p.x < 260.0 && p.y >= row_top && p.y < row_top + 73.8 {
++            // sRGB texture sampling is linear. The grey background is about 140/255 sRGB (0.262 linear),
++            // the ink/rim is nearly black. Recover its coverage, including the original antialiased edges.
++            let coverage = clamp((0.250 - texel.r) / 0.235, 0.0, 1.0);
++            // Same palette as omc_rules::hud::gauges::gear_color, converted to linear RGB.
++            var gear_rgb = vec3<f32>(1.0);
++            if gear == 2u {
++                gear_rgb = vec3<f32>(1.0, 0.021219, 0.021219);
++            } else if gear == 3u {
++                gear_rgb = vec3<f32>(0.038204, 1.0, 0.114435);
++            }
++            // Replace the ink's final colour, not its lighting. It stays readable in a dark cab.
++            rgb = mix(rgb, gear_rgb, coverage);
++        }
++    }
+     rgb = tone(rgb);
+ #ifdef BACKDROP
+ #ifdef VOLUMETRIC
+diff --git a/crates/omc-render/src/vegetation.rs b/crates/omc-render/src/vegetation.rs
+index eca77aa26454fd619dd41bc061b872774808a2b1..1049b7baed3dbd5dc84bedb65623ea90d757ebf3 100644
+--- a/crates/omc-render/src/vegetation.rs
++++ b/crates/omc-render/src/vegetation.rs
+@@ -132,6 +132,7 @@ pub struct Vegetation {
+     chunks: Vec<VegChunk>,
+     /// Each chunk's shift now (scene x, z) and whether it is drawn.
+     now: Vec<([f32; 2], bool)>,
++    shift_upload: Vec<[f32; 4]>,
+     world_ft: f32,
+     wraps: bool,
+     pub bytes: u64,
+@@ -259,6 +260,7 @@ impl Vegetation {
+             draws,
+             chunks,
+             now: vec![([f32::NAN; 2], false); n],
++            shift_upload: Vec::new(),
+             world_ft: if scene.world_ft > 0.0 { scene.world_ft } else { 8192.0 },
+             wraps: scene.wraps,
+             bytes: ((n + 1) * 16 + (scene.layers.len() + 1) * 16) as u64,
+@@ -270,6 +272,8 @@ impl Vegetation {
+     pub fn frame(&mut self, q: &wgpu::Queue, eye: [f32; 3]) -> bool {
+         let (ex, ez) = (eye[0], eye[2]);
+         let mut moved = false;
++        self.shift_upload.clear();
++        let mut first = 0usize;
+         if self.shadow.is_some() {
+             q.write_buffer(&self.shifts, self.chunks.len() as u64 * 16, bytemuck::cast_slice(&[eye[0], eye[1], eye[2], 0.0]));
+         }
+@@ -280,12 +284,20 @@ impl Vegetation {
+             let visible = edge <= c.reach;
+             let (was, shown) = self.now[k];
+             if was != shift {
+-                q.write_buffer(&self.shifts, k as u64 * 16, bytemuck::cast_slice(&[shift[0], shift[1], 0.0, 0.0]));
++                if !self.shift_upload.is_empty() && first + self.shift_upload.len() != k {
++                    q.write_buffer(&self.shifts, first as u64 * 16, bytemuck::cast_slice(&self.shift_upload));
++                    self.shift_upload.clear();
++                }
++                if self.shift_upload.is_empty() { first = k; }
++                self.shift_upload.push([shift[0], shift[1], 0.0, 0.0]);
+                 moved = true;
+             }
+             moved |= shown != visible;
+             self.now[k] = (shift, visible);
+         }
++        if !self.shift_upload.is_empty() {
++            q.write_buffer(&self.shifts, first as u64 * 16, bytemuck::cast_slice(&self.shift_upload));
++        }
+         moved
+     }
+ 
+diff --git a/crates/omc-render/src/water_sprites.rs b/crates/omc-render/src/water_sprites.rs
+index 25b69a0f6635f23cdd2f9246eb64e482e8651d04..39dfa998b1c68cae87b0b64a8e3d5c1dc2d8146d 100644
+--- a/crates/omc-render/src/water_sprites.rs
++++ b/crates/omc-render/src/water_sprites.rs
+@@ -55,6 +55,8 @@ pub struct WaterSprites {
+     blobs_on: bool,
+     rings_on: bool,
+     spray: Vec<Blob>,
++    sprite_upload: Vec<Sprite>,
++    new_rings: Vec<[f64; 3]>,
+     rings: Vec<([f64; 3], f64)>,
+     previous: Vec<Option<[f64; 3]>>,
+     last_spawn: Vec<f64>,
+@@ -116,7 +118,7 @@ impl WaterSprites {
+             cache: crate::pipeline_cache::get(d),
+         });
+         let buffer = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("water sprites"), contents: &vec![0u8; (BLOBS + RIPPLES) * 32], usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST });
+-        Ok(WaterSprites { pipeline, group, buffer, blobs_on, rings_on: rings_on && ripple.is_some(), spray: Vec::new(), rings: Vec::new(), previous: Vec::new(), last_spawn: Vec::new(), wheel: 0, seed: 0x2545_f491_4f6c_dd1d, count: 0 })
++        Ok(WaterSprites { pipeline, group, buffer, blobs_on, rings_on: rings_on && ripple.is_some(), spray: Vec::new(), sprite_upload: Vec::new(), new_rings: Vec::new(), rings: Vec::new(), previous: Vec::new(), last_spawn: Vec::new(), wheel: 0, seed: 0x2545_f491_4f6c_dd1d, count: 0 })
+     }
+ 
+     fn random(&mut self) -> f64 {
+@@ -178,7 +180,8 @@ impl WaterSprites {
+             }
+         }
+         // Blobs fly; one that falls to the water leaves a ripple.
+-        let mut new_rings = Vec::new();
++        self.new_rings.clear();
++        let new_rings = &mut self.new_rings;
+         // A blob not over the water falls back to the ground under it where it is now (`ground(p.x, p.z)`).
+         if let Some(g) = ground {
+             for p in &mut self.spray {
+@@ -203,7 +206,7 @@ impl WaterSprites {
+             p.life > 0.0
+         });
+         if self.rings_on {
+-            for r in new_rings {
++            for r in new_rings.drain(..) {
+                 if self.rings.len() < RIPPLES {
+                     self.rings.push((r, 0.0));
+                 }
+@@ -213,7 +216,8 @@ impl WaterSprites {
+             r.1 += dt;
+         }
+         self.rings.retain(|r| r.1 < RIPPLE_LIFE);
+-        let mut out: Vec<Sprite> = Vec::new();
++        self.sprite_upload.clear();
++        let out = &mut self.sprite_upload;
+         if self.blobs_on {
+             for p in &self.spray {
+                 let size = (1.4 + (BLOB_LIFE - p.life) * 0.7) as f32;
+@@ -227,7 +231,7 @@ impl WaterSprites {
+         }
+         self.count = out.len() as u32;
+         if !out.is_empty() {
+-            q.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&out));
++            q.write_buffer(&self.buffer, 0, bytemuck::cast_slice(out));
+         }
+     }
+ 
+diff --git a/crates/omc-rules/src/camera_rig.rs b/crates/omc-rules/src/camera_rig.rs
+index 4a2ff6b2de2bdbebd842f9e2b4c6774783993772..14a9bdd19e6f957ee8e5528266bb4ce463072386 100644
+--- a/crates/omc-rules/src/camera_rig.rs
++++ b/crates/omc-rules/src/camera_rig.rs
+@@ -60,7 +60,9 @@ pub struct ViewKeys {
+     pub camera_down: bool,
+     /// Shift held (Z mode's zoom takes the tilt keys then).
+     pub shift: bool,
+-    /// Backspace held: look back.
++    /// View Forward held: centre the cockpit (external direction changes are press events).
++    pub look_forward: bool,
++    /// View Backward held in the cockpit; the replay also uses this for its temporary look back.
+     pub look_back: bool,
+ }
+ 
+@@ -105,6 +107,8 @@ pub struct CameraRig {
+     last_view: Option<u32>,
+     pitch_by: f64,
+     heading_by: f64,
++    cockpit_look: (f64, f64),
++    cockpit_back: bool,
+     chase: ChaseCamera,
+     pub look: CameraLook,
+     fov: f64,
+@@ -121,10 +125,6 @@ pub struct CameraRig {
+     kept_changed: bool,
+ }
+ 
+-fn mat_vec(m: &[f64; 9], v: [f64; 3]) -> [f64; 3] {
+-    [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]]
+-}
+-
+ fn normalize(v: [f64; 3]) -> [f64; 3] {
+     let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+     if l > 0.0 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 0.0, 1.0] }
+@@ -140,7 +140,7 @@ impl CameraRig {
+         let short = settings.short_view_cycle.as_ref().map(|list| short_views(Some(list))).unwrap_or_default();
+         let view = saved_view.filter(|v| views.contains(v) || short.contains(v)).unwrap_or(views[2.min(views.len() - 1)]);
+         let look = CameraLook::new(settings.look, None);
+-        CameraRig { settings, view, target: 0, last_view: None, pitch_by: 0.0, heading_by: 0.0, chase: ChaseCamera::new(), look, fov: 60.0, replay_turn: 0.0, replay_zoom: 1.0, kept_tilt: BTreeMap::new(), kept_turn: BTreeMap::new(), kept_changed: false }
++        CameraRig { settings, view, target: 0, last_view: None, pitch_by: 0.0, heading_by: 0.0, cockpit_look: (0.0, 0.0), cockpit_back: false, chase: ChaseCamera::new(), look, fov: 60.0, replay_turn: 0.0, replay_zoom: 1.0, kept_tilt: BTreeMap::new(), kept_turn: BTreeMap::new(), kept_changed: false }
+     }
+ 
+     /// The tilt of each view and the wheel's zoom of each view kept from the last races (race.js `keptTilt`,
+@@ -171,7 +171,13 @@ impl CameraRig {
+     /// The tilt kept for a view, held to the pitches it allows (`keptTilt`); 0 for none.
+     fn kept_tilt_of(&self, mode: u32) -> f64 {
+         let (Some(base), Some(kept)) = (camera_mode(mode).map(|m| m.pitch), self.kept_tilt.get(&mode)) else { return 0.0 };
+-        kept.clamp(CAMERA_PITCH_MIN - base, CAMERA_PITCH_MAX - base)
++        if matches!(mode, 3 | 4) {
++            // Fixed cameras turn their gaze rather than orbiting the truck.
++            let limit = crate::camera_look::LOOK_PITCH_MAX / std::f64::consts::TAU * 65536.0;
++            kept.clamp(-limit, limit)
++        } else {
++            kept.clamp(CAMERA_PITCH_MIN - base, CAMERA_PITCH_MAX - base)
++        }
+     }
+ 
+     /// The chase camera starts afresh (replay.js `chase.reset()`: another truck watched).
+@@ -180,6 +186,36 @@ impl CameraRig {
+     }
+ 
+     /// The view is placed as if newly picked on the next frame (replay.js `lastView = -1`: the free camera put away).
++    pub fn recenter_camera(&mut self) {
++        self.pitch_by = 0.0;
++        self.heading_by = 0.0;
++        self.cockpit_look = (0.0, 0.0);
++        self.cockpit_back = false;
++        self.kept_tilt.remove(&self.view);
++        self.kept_turn.remove(&self.view);
++        self.look.reset();
++        self.look.set_back(false);
++        self.chase.reset();
++        self.kept_changed = true;
++    }
++
++    /// A forward/backward press selects the absolute direction, independent of the orbit controls.
++    /// Chase cameras keep their height and distance; even a normally side-facing view can face forward/back.
++    pub fn select_direction(&mut self, back: bool) {
++        if self.view == 0 {
++            self.cockpit_look = (0.0, 0.0);
++            self.cockpit_back = back;
++            return;
++        }
++        let Some(mode) = camera_mode(self.view) else { return };
++        self.heading_by = (if back { PI } else { 0.0 }) - angle(mode.offset);
++        self.kept_turn.insert(self.view, self.heading_by);
++        self.kept_changed = true;
++        self.look.reset();
++        self.look.set_back(false);
++        self.chase.reset();
++    }
++
+     pub fn reset_view(&mut self) {
+         self.last_view = None;
+     }
+@@ -222,7 +258,7 @@ impl CameraRig {
+     /// Tilt the chase camera while Camera up or down is held (or the pad's right stick), at the game's rate.
+     fn tilt(&mut self, keys: ViewKeys, pad_tilt: f64, dt: f64) {
+         let Some(base) = camera_mode(self.view).map(|m| m.pitch) else { return };
+-        if dt <= 0.0 || keys.shift {
++        if self.view == 0 || dt <= 0.0 || keys.shift {
+             return;
+         }
+         let mut way = (keys.camera_up as i32 - keys.camera_down as i32) as f64;
+@@ -235,7 +271,13 @@ impl CameraRig {
+         if way == 0.0 {
+             return;
+         }
+-        self.pitch_by = (self.pitch_by + way * CAMERA_TILT_RATE * dt).clamp(CAMERA_PITCH_MIN - base, CAMERA_PITCH_MAX - base);
++        let (min, max) = if matches!(self.view, 3 | 4) {
++            let limit = crate::camera_look::LOOK_PITCH_MAX / std::f64::consts::TAU * 65536.0;
++            (-limit, limit)
++        } else {
++            (CAMERA_PITCH_MIN - base, CAMERA_PITCH_MAX - base)
++        };
++        self.pitch_by = (self.pitch_by + way * CAMERA_TILT_RATE * dt).clamp(min, max);
+         // Kept for this view in the next races, as the wheel's zoom is (the game's sticky view keeps one view's pitch,
+         // 0x52b780).
+         self.kept_tilt.insert(self.view, self.pitch_by.round());
+@@ -243,11 +285,14 @@ impl CameraRig {
+     }
+ 
+     /// View Left and View Right turn the chase camera round the truck, a quarter turn a second (`0x52cd90`).
+-    fn turn(&mut self, keys: ViewKeys, dt: f64) {
+-        if dt <= 0.0 || !camera_mode(self.view).is_some_and(|m| m.dist > 0.0) {
++    fn turn(&mut self, keys: ViewKeys, pad_turn: f64, dt: f64) {
++        if dt <= 0.0 || self.view == 0 || camera_mode(self.view).is_none() {
+             return;
+         }
+-        let way = (keys.view_left as i32 - keys.view_right as i32) as f64;
++        let key_way = (keys.view_left as i32 - keys.view_right as i32) as f64;
++        let way = if key_way != 0.0 { key_way } else { -pad_turn };
++        // For fixed cameras the input rotates the gaze, not the eye's position around the truck.
++        let way = if matches!(self.view, 3 | 4) { -way } else { way };
+         if way != 0.0 {
+             self.heading_by = (self.heading_by + way * angle(CAMERA_PITCH_RATE) * dt.min(0.1)) % (PI * 2.0);
+             self.kept_turn.insert(self.view, self.heading_by);
+@@ -255,21 +300,34 @@ impl CameraRig {
+         }
+     }
+ 
+-    /// The head's turn in the cockpit (game angle units, `0x4ec530`): View Back (or Backspace) 0x8000, View Right
+-    /// 0x4000, View Left 0xc000, held; Left over Right over Back.
+-    pub fn cockpit_turn(&self, keys: ViewKeys) -> f64 {
++    /// The cockpit's rear-view shortcut and the separate smooth head offsets, in radians.
++    pub fn cockpit_angles(&self) -> (f64, (f64, f64)) {
++        (if self.cockpit_back { PI } else { 0.0 }, self.cockpit_look)
++    }
++
++    /// The original 2D dashboard only has four pictures; choose the nearest of those panels.
++    pub fn cockpit_panel_turn(&self) -> u32 {
+         if self.view != 0 {
+-            return 0.0;
++            return 0;
+         }
+-        if keys.view_left {
+-            0xc000 as f64
+-        } else if keys.view_right {
+-            0x4000 as f64
+-        } else if keys.camera_down || self.look.back() {
+-            0x8000 as f64
+-        } else {
+-            0.0
++        let (turn, (yaw, _)) = self.cockpit_angles();
++        (((turn + yaw) / (PI / 2.0)).round() as i32).rem_euclid(4) as u32 * 0x4000
++    }
++
++    fn step_cockpit(&mut self, keys: ViewKeys, pad_tilt: f64, pad_turn: f64, dt: f64) {
++        if keys.look_forward || keys.look_back {
++            // The explicit rear view is momentary; it does not inherit any previous head offset.
++            self.cockpit_back = keys.look_back && !keys.look_forward;
++            self.cockpit_look = (0.0, 0.0);
++            return;
+         }
++        self.cockpit_back = false;
++        let x = (keys.view_right as i32 - keys.view_left as i32) as f64;
++        let y = (keys.camera_up as i32 - keys.camera_down as i32) as f64;
++        let y = if self.settings.tilt_swap { -y } else { y };
++        let stick = (if keys.view_left || keys.view_right { x } else { pad_turn },
++            if !keys.shift && (keys.camera_up || keys.camera_down) { y } else { pad_tilt });
++        self.cockpit_look = crate::cockpit3d::step_cockpit_look(self.cockpit_look, Some(stick), dt);
+     }
+ 
+     /// The mouse moved: look round, on the views that are not the cockpit, BlimpCam or RaceCam.
+@@ -288,11 +346,17 @@ impl CameraRig {
+ 
+     /// Places the camera for this frame (`placeCamera`).
+     pub fn frame(&mut self, p: &WatchedTruck, keys: ViewKeys, pad_tilt: f64, dt: f64, world: &CameraWorld) -> CameraView {
++        self.frame_with_pad_turn(p, keys, pad_tilt, 0.0, dt, world)
++    }
++
++    pub fn frame_with_pad_turn(&mut self, p: &WatchedTruck, keys: ViewKeys, pad_tilt: f64, pad_turn: f64, dt: f64, world: &CameraWorld) -> CameraView {
+         let base_fov = fov_base(self.settings.chase_fov);
+         if self.last_view != Some(self.view) {
+             self.last_view = Some(self.view);
+             self.pitch_by = self.kept_tilt_of(self.view);
+-            self.heading_by = if camera_mode(self.view).is_some_and(|m| m.dist > 0.0) { self.kept_turn.get(&self.view).copied().unwrap_or(0.0) } else { 0.0 };
++            self.heading_by = if self.view != 0 { self.kept_turn.get(&self.view).copied().unwrap_or(0.0) } else { 0.0 };
++            self.cockpit_look = (0.0, 0.0);
++            self.cockpit_back = false;
+             self.look.reset();
+             if !camera_mode(self.view).is_some_and(|m| m.dist > 0.0) {
+                 self.chase.reset();
+@@ -300,20 +364,15 @@ impl CameraRig {
+             self.fov = fov_for(self.view, base_fov);
+         }
+         self.tilt(keys, pad_tilt, dt);
+-        self.turn(keys, dt);
++        self.turn(keys, pad_turn, dt);
+         self.look.set_back(keys.look_back);
+         self.look.step(dt);
+         if self.view == 0 {
+-            // The cockpit: the eye 4 ft up and 1 ft ahead of the truck's origin, turning with the whole body
+-            // (0x553cf0), the head turned by the View keys.
+-            let e = mat_vec(&p.matrix, COCKPIT_EYE);
+-            let t = angle(self.cockpit_turn(keys));
+-            return CameraView {
+-                position: [p.pos[0] + e[0], p.pos[1] + e[1], p.pos[2] + e[2]],
+-                forward: mat_vec(&p.matrix, [t.sin(), 0.0, t.cos()]),
+-                up: mat_vec(&p.matrix, [0.0, 1.0, 0.0]),
+-                fov_deg: self.fov,
+-            };
++            // The fallback cockpit and the 3D cockpit share exactly the same head motion.
++            self.step_cockpit(keys, pad_tilt, pad_turn, dt);
++            let (turn, (yaw, pitch)) = self.cockpit_angles();
++            let eye = crate::cockpit3d::cockpit_camera(&p.matrix, p.pos, COCKPIT_EYE, turn, yaw, pitch);
++            return CameraView { position: eye.position, forward: eye.forward, up: eye.up, fov_deg: self.fov };
+         }
+         let mode = self.view;
+         let stood = match mode {
+@@ -328,7 +387,7 @@ impl CameraRig {
+             // These two stand still and frame the truck: the mouse turns their gaze and the wheel changes their lens.
+             Some(s) => (
+                 s.position,
+-                turned_target(s.position, s.target, self.look.yaw(), self.look.pitch()),
++                turned_target(s.position, s.target, self.heading_by + self.look.yaw(), angle(self.pitch_by) + self.look.pitch()),
+                 Some(s.zoom.unwrap_or(1.0) * self.look.zoom(mode)),
+             ),
+             None => {
+@@ -447,8 +506,22 @@ mod tests {
+         let v = rig.frame(&truck(), ViewKeys::default(), 0.0, 0.016, &world);
+         assert_eq!(v.position, [100.0, 14.0, 101.0]);
+         assert_eq!(v.forward, [0.0, 0.0, 1.0]);
+-        let right = rig.frame(&truck(), ViewKeys { view_right: true, ..Default::default() }, 0.0, 0.016, &world);
+-        assert!((right.forward[0] - 1.0).abs() < 1e-9);
++        let right = rig.frame(&truck(), ViewKeys { view_right: true, ..Default::default() }, 0.0, 0.1, &world);
++        assert!(right.forward[0] > 0.0);
++        let up = rig.frame(&truck(), ViewKeys { camera_up: true, ..Default::default() }, 0.0, 0.25, &world);
++        assert!(up.forward[1] > 0.0 && up.forward[2] > 0.0, "Camera Up is not the forward/back shortcut");
++        let down = rig.frame(&truck(), ViewKeys { camera_down: true, ..Default::default() }, 0.0, 0.25, &world);
++        assert!(down.forward[1] < 0.0 && down.forward[2] > 0.0, "Camera Down does not look backwards");
++        let back = rig.frame_with_pad_turn(&truck(), ViewKeys { look_back: true, ..Default::default() }, 1.0, 1.0, 0.016, &world);
++        assert!(back.forward[2] < -0.999999);
++        assert_eq!(rig.cockpit_panel_turn(), 0x8000);
++        let released = rig.frame(&truck(), ViewKeys::default(), 0.0, 0.016, &world);
++        assert_eq!(released.forward, [0.0, 0.0, 1.0]);
++        let half = rig.frame_with_pad_turn(&truck(), ViewKeys::default(), 0.0, 0.5, 0.25, &world);
++        let held = rig.frame_with_pad_turn(&truck(), ViewKeys::default(), 0.0, 0.5, 0.25, &world);
++        assert_eq!(half, held);
++        let front = rig.frame_with_pad_turn(&truck(), ViewKeys { look_forward: true, ..Default::default() }, 0.0, 0.5, 0.016, &world);
++        assert_eq!(front.forward, [0.0, 0.0, 1.0]);
+     }
+ 
+     #[test]
+@@ -464,6 +537,35 @@ mod tests {
+         assert_eq!(rig.target, 7);
+     }
+ 
++    #[test]
++    fn external_direction_shortcuts_latch_and_keep_the_camera_height() {
++        let flat = |_: f64, _: f64| 0.0;
++        let world = CameraWorld { height: &flat, straights: &[], centroid: None, surfaces: None };
++        let mut rig = CameraRig::new(RigSettings { camera_system: "mtm2".into(), ..Default::default() }, Some(5));
++        rig.frame(&truck(), ViewKeys::default(), 0.0, 0.016, &world);
++        rig.frame(&truck(), ViewKeys { camera_up: true, ..Default::default() }, 0.0, 0.1, &world);
++        let pitch = rig.pitch_by;
++        rig.select_direction(false);
++        let forward = rig.frame(&truck(), ViewKeys::default(), 0.0, 0.016, &world);
++        assert!(forward.position[2] < truck().pos[2]);
++        assert_eq!(rig.pitch_by, pitch);
++        rig.select_direction(true);
++        let backward = rig.frame(&truck(), ViewKeys::default(), 0.0, 0.016, &world);
++        assert!(backward.position[2] > truck().pos[2]);
++        for _ in 0..120 {
++            rig.frame(&truck(), ViewKeys::default(), 0.0, 0.016, &world);
++        }
++        assert_eq!(rig.pitch_by, pitch);
++        assert_eq!(rig.heading_by, 0.0, "the front view remains facing backwards");
++        rig.frame_with_pad_turn(&truck(), ViewKeys::default(), 0.0, 1.0, 0.1, &world);
++        let heading = rig.heading_by;
++        assert_ne!(heading, 0.0);
++        rig.frame(&truck(), ViewKeys::default(), 0.0, 1.0, &world);
++        assert_eq!(rig.heading_by, heading, "the external orbit stays where it was left");
++        rig.recenter_camera();
++        assert_eq!((rig.heading_by, rig.pitch_by), (0.0, 0.0));
++    }
++
+     /// "Inertia widens the lens" opens Z mode's Inertia view (10) as the truck speeds up, and only that view: the EVO
+     /// camera system's Inertia (15) keeps its lens.
+     #[test]
+diff --git a/crates/omc-rules/src/cockpit3d.rs b/crates/omc-rules/src/cockpit3d.rs
+index cb9b2dc3020751ca322b805e9a7ee43de4ce8cc3..c56a598335f347472f53fe7aff6cd37ca07cce85 100644
+--- a/crates/omc-rules/src/cockpit3d.rs
++++ b/crates/omc-rules/src/cockpit3d.rs
+@@ -472,23 +472,25 @@ pub fn mirror_screen_rect(corners: &[[f64; 3]; 4], eye: &Eye, fov_deg: f64, shif
+ /// The look's limits, radians: 27306 and 6371 of 65536.
+ pub const LOOK_YAW_MAX: f64 = 27306.0 / 65536.0 * std::f64::consts::TAU;
+ pub const LOOK_PITCH_MAX: f64 = 6371.0 / 65536.0 * std::f64::consts::TAU;
+-/// How fast a full stick looks round, radians a second (180 degrees).
+-pub const LOOK_RATE: f64 = std::f64::consts::PI;
+-/// The ease back's time constant, seconds, and the offset that snaps to 0 (64 of 65536).
+-pub const LOOK_EASE_S: f64 = 0.045;
+-pub const LOOK_SNAP: f64 = 64.0 / 65536.0 * std::f64::consts::TAU;
+-
+-/// `stepCockpitLook`: `look` (yaw right, pitch up, radians), `stick` (x right, y up, -1..1), `dt` seconds (capped at
+-/// 0.25). A stick off centre moves the look, held to +-150 and +-35 degrees; a centred one lets it ease back.
++/// How fast the head moves to the requested angle (540 degrees a second).
++pub const LOOK_RECENTER_RATE: f64 = std::f64::consts::PI * 3.0;
++/// The stick specifies an absolute head angle, not a rotation speed. Full throw is +-150 degrees yaw and
++/// +-35 degrees pitch; releasing either axis brings that axis back to the centre. Use a bounded angular
++/// speed to smooth both movement and return, independently of the frame rate.
+ pub fn step_cockpit_look(look: (f64, f64), stick: Option<(f64, f64)>, dt: f64) -> (f64, f64) {
+     let t = if dt.is_finite() { dt.clamp(0.0, 0.25) } else { 0.0 };
+     let (x, y) = stick.unwrap_or((0.0, 0.0));
+-    if x != 0.0 || y != 0.0 {
+-        return ((look.0 + x * LOOK_RATE * t).clamp(-LOOK_YAW_MAX, LOOK_YAW_MAX), (look.1 + y * LOOK_RATE * t).clamp(-LOOK_PITCH_MAX, LOOK_PITCH_MAX));
++    let axis = |v: f64| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
++    let target = (axis(x) * LOOK_YAW_MAX, axis(y) * LOOK_PITCH_MAX);
++    let delta = (target.0 - look.0, target.1 - look.1);
++    let remaining = delta.0.abs().max(delta.1.abs());
++    let step = LOOK_RECENTER_RATE * t;
++    if remaining <= step {
++        target
++    } else {
++        let k = step / remaining;
++        (look.0 + delta.0 * k, look.1 + delta.1 * k)
+     }
+-    let k = (-t / LOOK_EASE_S).exp();
+-    let ease = |v: f64| if (v * k).abs() < LOOK_SNAP { 0.0 } else { v * k };
+-    (ease(look.0), ease(look.1))
+ }
+ 
+ #[cfg(test)]
+@@ -651,19 +653,40 @@ mod tests {
+     #[test]
+     fn smooth_cockpit_look() {
+         let l = step_cockpit_look((0.0, 0.0), Some((1.0, 0.0)), 0.1);
+-        close(l.0, std::f64::consts::PI * 0.1);
+-        let l = step_cockpit_look((0.0, 0.0), Some((0.5, 1.0)), 1.0);
+-        close(l.0, std::f64::consts::PI * 0.5 * 0.25);
+-        close(l.1, LOOK_PITCH_MAX);
++        close(l.0, LOOK_RECENTER_RATE * 0.1);
++        let target = (LOOK_YAW_MAX * 0.5, LOOK_PITCH_MAX);
++        let l = step_cockpit_look((0.0, 0.0), Some((0.5, 1.0)), 0.25);
++        assert_eq!(l, target);
++        assert_eq!(step_cockpit_look(l, Some((0.5, 1.0)), 0.25), target, "holding the stick does not accumulate rotation");
+         let l = step_cockpit_look((2.6, 0.6), Some((1.0, 1.0)), 0.25);
+         close(l.0, LOOK_YAW_MAX);
+         close(l.1, LOOK_PITCH_MAX);
+         assert!((LOOK_YAW_MAX.to_degrees() - 150.0).abs() < 0.01);
+         assert!((LOOK_PITCH_MAX.to_degrees() - 35.0).abs() < 0.01);
+-        let l = step_cockpit_look((1.0, -0.5), None, 0.045);
+-        close(l.0, (-1f64).exp());
+-        close(l.1, -0.5 * (-1f64).exp());
+-        assert_eq!(step_cockpit_look((0.006, 0.0), None, 0.01), (0.0, 0.0), "under 64 units snaps to 0");
++        assert_eq!(step_cockpit_look((1.0, -0.5), Some((1.0, 1.0)), 0.0), (1.0, -0.5));
++        let l = step_cockpit_look(target, Some((0.5, 0.0)), 0.25);
++        assert_eq!(l, (target.0, 0.0), "one axis can return while the other is held");
++    }
++
++    #[test]
++    fn releasing_the_cockpit_stick_recentres_the_view() {
++        let original = (1.0, -0.5);
++        let partial = step_cockpit_look(original, Some((0.0, 0.0)), 0.045);
++        assert!(partial.0 > 0.0 && partial.0 < original.0);
++        assert!(partial.1 < 0.0 && partial.1 > original.1);
++        close(partial.1, -partial.0 * 0.5);
++        assert_eq!(step_cockpit_look(original, None, 0.045), partial);
++        assert_eq!(step_cockpit_look(original, Some((0.0, 0.0)), 0.25), (0.0, 0.0));
++        assert_eq!(step_cockpit_look(original, None, 0.0), original);
++        assert_eq!(step_cockpit_look((0.0, 0.0), None, 0.016), (0.0, 0.0));
++        // The same angular return at different frame rates, with no overshoot.
++        for hz in [30.0, 60.0, 144.0] {
++            let mut look = (-LOOK_YAW_MAX, LOOK_PITCH_MAX);
++            for _ in 0..(hz * 0.5) as usize {
++                look = step_cockpit_look(look, Some((0.0, 0.0)), 1.0 / hz);
++            }
++            assert_eq!(look, (0.0, 0.0));
++        }
+     }
+ 
+     #[test]
+diff --git a/crates/omc-rules/src/hud/gauges.rs b/crates/omc-rules/src/hud/gauges.rs
+index b10674cbcd9affe0d2d7a544e8a856aa5a370d41..ad43e4d830297d8759dbc94c6380c112aef0e8a4 100644
+--- a/crates/omc-rules/src/hud/gauges.rs
++++ b/crates/omc-rules/src/hud/gauges.rs
+@@ -21,6 +21,21 @@ pub fn gear_label(gear: i32) -> String {
+     }
+ }
+ 
++/// OMC's gear indicator palette, shared by the HUD and cockpit lamps.
++/// The number is the game's gear (1 Park, 2 Reverse, 3 Neutral).
++pub fn gear_color(gear: i32) -> [u8; 3] {
++    match gear {
++        2 => [255, 40, 40],
++        3 => [55, 255, 95],
++        _ => [255, 255, 255],
++    }
++}
++
++/// Scale a gear lamp's sRGB brightness without changing its hue.
++pub fn gear_brightness(color: [u8; 3], percent: u8) -> [u8; 3] {
++    color.map(|c| ((u16::from(c) * u16::from(percent.min(100)) + 50) / 100) as u8)
++}
++
+ /// The speedometer's full scale and tick spacing: mph, kph.
+ pub const SPEED_SCALE_MPH: (u32, u32) = (110, 10);
+ pub const SPEED_SCALE_KPH: (u32, u32) = (180, 20);
+@@ -135,6 +150,16 @@ mod tests {
+         assert!(SPEED_SCALE_KPH.0 as f64 >= 110.0 * 1.609);
+     }
+ 
++    #[test]
++    fn gear_indicator_palette() {
++        assert_eq!(gear_color(1), [255; 3]);
++        assert_eq!(gear_color(2), [255, 40, 40]);
++        assert_eq!(gear_color(3), [55, 255, 95]);
++        for g in 4..=9 { assert_eq!(gear_color(g), [255; 3]); }
++        assert_eq!(gear_brightness(gear_color(1), 25), [64; 3]);
++        assert_eq!(gear_brightness(gear_color(3), 25), [14, 64, 24]);
++    }
++
+     #[test]
+     fn gear_labels() {
+         let l: Vec<String> = (1..=6).map(gear_label).collect();
+diff --git a/crates/omc-rules/src/input/bindings.rs b/crates/omc-rules/src/input/bindings.rs
+index 20db4259923e5ecf90cb25eb556ae66a87aca63b..1a784d8692d7f8169a0020dc21c74581885fbc1a 100644
+--- a/crates/omc-rules/src/input/bindings.rs
++++ b/crates/omc-rules/src/input/bindings.rs
+@@ -37,11 +37,15 @@ pub const ACTIONS: &[Action] = &[
+     a("dashboard", "Dashboard"),
+     a("hud", "Timing display"),
+     a("fps", "FPS counter"),
+-    // The game's four View keys (MONSTER_EXE_ANALYSIS.md 11).
+-    a("viewLeft", "View Left"),
+-    a("viewRight", "View Right"),
+-    a("cameraUp", "View Forward"),
+-    a("cameraDown", "View Back"),
++    // Separate continuous camera rotation from the forward/backward view shortcuts.
++    a("cameraUp", "Camera Up"),
++    a("cameraDown", "Camera Down"),
++    a("viewLeft", "Camera Left"),
++    a("viewRight", "Camera Right"),
++    a("viewForward", "View Forward"),
++    a("viewBackward", "View Backward"),
++    a("recenterCamera", "Recenter Camera"),
++    a("toggleMirror", "Toggle Rearview Mirror"),
+     a("map", "Map"),
+     a("mapZoomIn", "Map zoom in"),
+     a("mapZoomOut", "Map zoom out"),
+@@ -80,11 +84,15 @@ pub fn default_keys(id: &str) -> &'static [&'static str] {
+         "fps" => &["KeyU"],
+         // The game's Insert and Delete.
+         "viewLeft" => &["Insert"],
+-        "viewRight" => &["Delete"],
++        "viewRight" => &["End"],
++        "recenterCamera" => &["Delete"],
+         // Held: the chase camera tilts (cameras.rs `CAMERA_PITCH_RATE`), as the game's keypad minus and plus.
+         "cameraUp" => &["Minus", "NumpadSubtract"],
+         "cameraDown" => &["Equal", "NumpadAdd"],
+-        "map" => &["Tab", "KeyM"],
++        "viewForward" => &["Home"],
++        "viewBackward" => &["Backspace"],
++        "toggleMirror" => &["KeyM"],
++        "map" => &["Tab"],
+         "mapZoomIn" => &["BracketRight"],
+         "mapZoomOut" => &["BracketLeft"],
+         "names" => &["KeyN"],
+@@ -114,11 +122,13 @@ impl Bindings {
+     }
+ }
+ 
+-/// The defaults with the player's changes on top; unknown actions and empty lists are ignored (`mergeBindings`).
++/// The defaults with the player's changes on top; unknown actions are ignored; empty lists explicitly unbind (`mergeBindings`).
+ pub fn merge_bindings(saved: Option<&BTreeMap<String, Vec<String>>>) -> Bindings {
+     let mut merged = BTreeMap::new();
+     for action in ACTIONS {
+-        let codes = saved.and_then(|s| s.get(action.id)).filter(|c| !c.is_empty());
++        let codes = saved.and_then(|s| s.get(action.id));
++        // Migrate the old default Delete binding when introducing camera recenter.
++        let codes = if action.id == "viewRight" && saved.and_then(|s| s.get("recenterCamera")).is_none() && codes.is_some_and(|c| c.len() == 1 && c[0] == "Delete") { None } else { codes };
+         merged.insert(
+             action.id,
+             match codes {
+@@ -127,6 +137,27 @@ pub fn merge_bindings(saved: Option<&BTreeMap<String, Vec<String>>>) -> Bindings
+             },
+         );
+     }
++    // Old options saved every action, including the former Tab/M map default.
++    // Preserve custom assignments of M; migrate only the old default map pair.
++    if saved.and_then(|s| s.get("toggleMirror")).is_none() {
++        if let Some(map) = merged.get_mut("map") {
++            if map.len() == 2 && map.iter().any(|k| k == "Tab") && map.iter().any(|k| k == "KeyM") {
++                map.retain(|k| k != "KeyM");
++            }
++        }
++        if merged.iter().any(|(&id, keys)| id != "toggleMirror" && keys.iter().any(|k| k == "KeyM")) {
++            merged.insert("toggleMirror", Vec::new());
++        }
++    }
++    // Do not steal a custom key from a pre-14.10 control when adding new defaults.
++    for id in ["viewForward", "viewBackward"] {
++        if saved.is_none_or(|s| !s.contains_key(id)) {
++            let available: Vec<String> = merged[id].iter().filter(|key| {
++                !merged.iter().any(|(&other, keys)| other != id && keys.contains(key))
++            }).cloned().collect();
++            merged.insert(id, available);
++        }
++    }
+     Bindings(merged)
+ }
+ 
+@@ -180,7 +211,7 @@ mod tests {
+         saved.insert("accelerate".to_string(), vec![]);
+         saved.insert("bogus".to_string(), vec!["KeyZ".to_string()]);
+         let m = merge_bindings(Some(&saved));
+-        assert_eq!(m.keys("accelerate"), default_keys("accelerate"));
++        assert!(m.keys("accelerate").is_empty());
+         assert_eq!(m.0.len(), ACTIONS.len());
+     }
+ 
+@@ -195,6 +226,36 @@ mod tests {
+         assert_eq!(b.keys("chat"), ["Enter", "NumpadEnter"]);
+     }
+ 
++    #[test]
++    fn mirror_defaults_and_old_map_migration() {
++        let mut saved = BTreeMap::new();
++        saved.insert("map".to_string(), vec!["Tab".into(), "KeyM".into()]);
++        saved.insert("cameraUp".to_string(), vec!["Home".into()]);
++        let b = merge_bindings(Some(&saved));
++        assert_eq!(b.keys("map"), ["Tab"]);
++        assert_eq!(b.keys("toggleMirror"), ["KeyM"]);
++        assert_eq!(b.keys("cameraUp"), ["Home"]);
++        saved.insert("horn".to_string(), vec!["KeyM".into()]);
++        assert!(merge_bindings(Some(&saved)).keys("toggleMirror").is_empty());
++        saved.insert("toggleMirror".to_string(), vec!["KeyJ".into()]);
++        assert_eq!(merge_bindings(Some(&saved)).keys("toggleMirror"), ["KeyJ"]);
++    }
++
++    #[test]
++    fn camera_rotation_and_direction_bindings_are_independent() {
++        let defaults = merge_bindings(None);
++        assert_eq!(defaults.keys("cameraUp"), ["Minus", "NumpadSubtract"]);
++        assert_eq!(defaults.keys("cameraDown"), ["Equal", "NumpadAdd"]);
++        assert_eq!(defaults.keys("viewForward"), ["Home"]);
++        assert_eq!(defaults.keys("viewBackward"), ["Backspace"]);
++        let mut saved = BTreeMap::new();
++        saved.insert("cameraUp".into(), vec!["Home".into()]);
++        let migrated = merge_bindings(Some(&saved));
++        assert_eq!(migrated.keys("cameraUp"), ["Home"]);
++        assert!(migrated.keys("viewForward").is_empty());
++        assert_eq!(migrated.keys("viewBackward"), ["Backspace"]);
++    }
++
+     #[test]
+     fn conflicts_and_labels() {
+         let b = merge_bindings(None);
+diff --git a/crates/omc-rules/src/input/pad_bindings.rs b/crates/omc-rules/src/input/pad_bindings.rs
+index 3576ba725b5423e176d379dcbcb206fff14f8925..36923eeb10232217c9363aa94f4fcc442a20681a 100644
+--- a/crates/omc-rules/src/input/pad_bindings.rs
++++ b/crates/omc-rules/src/input/pad_bindings.rs
+@@ -40,6 +40,11 @@ pub fn pad_button_label(i: usize) -> String {
+ /// The actions read by the driving input itself (gamepad.rs), not as keys.
+ pub const PAD_DRIVE_ACTIONS: [&str; 5] = ["shiftUp", "shiftDown", "handbrake", "zoomIn", "zoomOut"];
+ 
++/// The app reads these directly so that pad camera buttons work independently of keyboard assignments.
++pub const PAD_CAMERA_ACTIONS: [&str; 7] = [
++    "viewLeft", "viewRight", "cameraUp", "cameraDown", "viewForward", "viewBackward", "recenterCamera",
++];
++
+ /// The actions a button can be given: the keys' actions less the sticks' and triggers', and the zoom (`PAD_ACTIONS`).
+ pub fn pad_actions() -> Vec<&'static str> {
+     const NOT_ON_BUTTONS: [&str; 5] = ["accelerate", "brake", "left", "right", "chat"];
+@@ -57,6 +62,7 @@ pub fn default_pad_buttons(id: &str) -> &'static [usize] {
+         "handbrake" => &[pad::DOWN],
+         "helicopter" => &[pad::Y],
+         "camera" => &[pad::X],
++        "recenterCamera" => &[pad::RS],
+         "dashboard" => &[pad::A],
+         "map" => &[pad::B],
+         "pause" => &[pad::START],
+@@ -159,6 +165,23 @@ mod tests {
+         assert_eq!(keys.get(&pad::RB), None);
+     }
+ 
++    #[test]
++    fn camera_direction_buttons_can_be_assigned_independently() {
++        let saved = bind_pad_button(None, "viewBackward", pad::LS);
++        let saved = bind_pad_button(Some(&saved), "viewForward", pad::BACK);
++        let b = merge_pad_bindings(Some(&saved));
++        assert_eq!(b.buttons("viewBackward"), [pad::LS]);
++        assert_eq!(b.buttons("viewForward"), [pad::BACK]);
++        assert_eq!(b.buttons("recenterCamera"), [pad::RS]);
++        assert_eq!(b.buttons("cameraDown"), []);
++        let before = vec![false; 17];
++        let mut held = before.clone();
++        held[pad::LS] = true;
++        assert!(pad_held(&held, b.buttons("viewBackward")));
++        assert_eq!(pad_key_changes(&b, &before, &held), [("viewBackward", true)]);
++        assert_eq!(pad_key_changes(&b, &held, &before), [("viewBackward", false)]);
++    }
++
+     #[test]
+     fn a_button_given_to_an_action_leaves_the_one_that_had_it() {
+         let saved = bind_pad_button(None, "handbrake", pad::B);
+diff --git a/crates/omc-rules/src/settings.rs b/crates/omc-rules/src/settings.rs
+index b87ace4f734924ac8421fbff5d4ed345300d05ee..fac91fdd6d52cbe6454cf7bd64600adc5face96d 100644
+--- a/crates/omc-rules/src/settings.rs
++++ b/crates/omc-rules/src/settings.rs
+@@ -432,6 +432,8 @@ pub struct Settings {
+     pub loose_wheels: bool,
+     pub loose_wheels_repair_s: u32,
+     pub auto_shift: bool,
++    pub mtm_handbrake: bool,
++    pub mtm_physics_enhancements: bool,
+     pub steering_response: u32,
+     pub steer_model: SteerModel,
+     pub steer_range: u32,
+@@ -653,6 +655,8 @@ impl Default for Settings {
+             loose_wheels: false,
+             loose_wheels_repair_s: 8,
+             auto_shift: true,
++            mtm_handbrake: true,
++            mtm_physics_enhancements: true,
+             steering_response: 10,
+             steer_model: SteerModel::Original,
+             steer_range: 90,
+diff --git a/crates/omc-rules/src/truck_lights.rs b/crates/omc-rules/src/truck_lights.rs
+index d612412d3f6762641cb0ec52c4324c0922079657..5b28613b9570be8f4af5dbcc142f38110603c44b 100644
+--- a/crates/omc-rules/src/truck_lights.rs
++++ b/crates/omc-rules/src/truck_lights.rs
+@@ -233,12 +233,12 @@ pub fn lamp_level(light: &Lamp, s: &LampState) -> f64 {
+     }
+ }
+ 
+-/// How brightly a lit lamp's lens glows against the screen's white (`lensGlow`): a headlight 7 times, a tail lamp 4.5,
++/// How brightly a lit lamp's lens glows against the screen's white (`lensGlow`): a headlight 3.5 times, a tail lamp 2.25,
+ /// others 3, and by day (`daylight` 1) 0.45 of that.
+ pub fn lens_glow(light: &Lamp, level: f64, daylight: f64) -> f64 {
+     let full = match light.kind {
+-        0 | 3 => 7.0,
+-        1 => 4.5,
++        0 | 3 => 3.5,
++        1 => 2.25,
+         _ => 3.0,
+     };
+     level * full * (1.0 - 0.55 * daylight.clamp(0.0, 1.0))
+@@ -275,10 +275,10 @@ pub fn headlight_reach(daylight: f64) -> f64 {
+ }
+ 
+ /// How far past its drawn cone a lamp's light still reaches the ground, as a share of the cone's length (`POOL_REACH`).
+-pub const POOL_REACH: f64 = 2.0;
++pub const POOL_REACH: f64 = 4.0;
+ 
+ /// A beam as light in the air at full level and in air that shows it fully (render/light-beam.js `SHAFT_INTENSITY`).
+-pub const SHAFT_INTENSITY: f64 = 0.2;
++pub const SHAFT_INTENSITY: f64 = 0.035;
+ 
+ /// How much of a beam shows against the weather's own light (OMC only, user 2026-12-08): a beam is light added to the
+ /// air, which the eye sees only against the dark. Full from Night's light (0.25, `WeatherLook::light`) down, fading
+@@ -328,18 +328,19 @@ pub fn headlight_pool(lights: &[Lamp]) -> Option<HeadlightPool> {
+     let spread = lamps.iter().map(|l| (l.pos[0] - pos[0]).hypot(l.pos[1] - pos[1])).fold(f64::NEG_INFINITY, f64::max);
+     let cone_length = lamps.iter().map(|l| l.cone_length).fold(f64::NEG_INFINITY, f64::max);
+     let angle = lamps.iter().map(|l| (l.cone_rim.max(l.cone_base) + spread).atan2(l.cone_length)).fold(f64::NEG_INFINITY, f64::max);
+-    Some(HeadlightPool { pos, dir, angle: angle.min(std::f64::consts::PI / 3.0), reach: cone_length * POOL_REACH })
++    // Custom patch: broaden the surface pool without changing the visible lamp cone or its aim.
++    Some(HeadlightPool { pos, dir, angle: (angle * 2.5).clamp(0.85, std::f64::consts::PI / 3.0), reach: cone_length * POOL_REACH })
+ }
+ 
+-/// A headlight pool's strength in the dark (render/weather-scene.js `SPOT_INTENSITY`): about a clear day's sun.
+-pub const POOL_STRENGTH: f64 = 2.4;
++/// Custom patch: stronger surface illumination, independent of the visible beam and lens glow.
++pub const POOL_STRENGTH: f64 = 7.2;
+ /// The scene's pools, one a truck that can be lit at once (weather-scene.js `SPOTS`).
+ pub const POOL_SLOTS: usize = 4;
+ /// The pool of the game's own lamps, the same for every truck (`DEFAULT_POOL`): its half-angle (rad) and reach (feet).
+-pub const DEFAULT_POOL_ANGLE: f64 = 0.55;
+-pub const DEFAULT_POOL_DISTANCE: f64 = 300.0;
+-/// The pools' soft edge (weather-scene.js: three.js `SpotLight` penumbra 0.65) and colour (0xfff2d8, linear).
+-pub const POOL_PENUMBRA: f64 = 0.65;
++pub const DEFAULT_POOL_ANGLE: f64 = 0.85;
++pub const DEFAULT_POOL_DISTANCE: f64 = 600.0;
++/// Custom patch: fade the surface pool from its axis to its outer edge.
++pub const POOL_PENUMBRA: f64 = 1.0;
+ pub const POOL_COLOUR: [f64; 3] = [1.0, 0.887_923, 0.686_685];
+ 
+ /// A truck as the pools see it (`placeHeadlightPools`'s `trucks`): game feet, its heading (rad), whether its lamps are
+@@ -782,9 +783,9 @@ mod tests {
+         let pool = headlight_pool(&lights).unwrap();
+         assert!(pool.pos.iter().zip([0.0, 2.0, 8.7]).all(|(a, b)| (a - b).abs() < 1e-9));
+         assert!((pool.dir[1] - (-0.1745f64).sin()).abs() < 1e-9 && pool.dir[2] > 0.98);
+-        assert!((pool.angle - (11.0f64 + 2.4).atan2(75.0)).abs() < 1e-9);
+-        assert_eq!(pool.reach, 150.0);
+-        assert_eq!(headlight_pool(&[roof]).unwrap().reach, 80.0);
++        assert!((pool.angle - 0.85).abs() < 1e-9);
++        assert_eq!(pool.reach, 300.0);
++        assert_eq!(headlight_pool(&[roof]).unwrap().reach, 160.0);
+         assert!(headlight_pool(&[tail]).is_none() && headlight_pool(&[]).is_none());
+         // Placed by the truck's rotation: turned to face +x, it throws along +x from its own lamps.
+         let turned = [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0];
+@@ -793,7 +794,7 @@ mod tests {
+         let p = slots[0].position;
+         assert!((p[0] - 108.7).abs() < 1e-9 && (p[1] - 12.0).abs() < 1e-9 && (p[2] + 50.0).abs() < 1e-9);
+         assert!(slots[0].target[0] > 200.0);
+-        assert_eq!((slots[0].angle, slots[0].distance), (pool.angle, 150.0));
++        assert_eq!((slots[0].angle, slots[0].distance), (pool.angle, 300.0));
+         // A replay's truck, given without its lamps, takes the game's pool 6 ft ahead of it.
+         let (_, slots) = place_headlight_pools(&[PoolTruck { own_pool: false, pool: None, ..t }], &PoolEnv { daylight: 0.0, ..DAY }, 1);
+         assert_eq!((slots[0].intensity, slots[0].angle), (2.4, DEFAULT_POOL_ANGLE));
+diff --git a/crates/omc-sim/src/init.rs b/crates/omc-sim/src/init.rs
+index fdea7e6452f24766634bd5ffd87aff8efec47b60..44e9c8d9a693144766fdad2199306c7e8aed6833 100644
+--- a/crates/omc-sim/src/init.rs
++++ b/crates/omc-sim/src/init.rs
+@@ -578,6 +578,10 @@ pub struct SessionInit {
+     #[serde(default)]
+     pub auto_shift: Option<bool>,
+     #[serde(default)]
++    pub mtm_handbrake: Option<bool>,
++    #[serde(default)]
++    pub mtm_physics_enhancements: Option<bool>,
++    #[serde(default)]
+     pub shift_in_auto: bool,
+     #[serde(default)]
+     pub checkpoint_heli: bool,
+diff --git a/crates/omc-sim/src/session.rs b/crates/omc-sim/src/session.rs
+index 9c7cfcef7e473bf5cb1518e7e77d16fe95283a23..205bc816d1578be454a849a68b58a6ee2e48f999 100644
+--- a/crates/omc-sim/src/session.rs
++++ b/crates/omc-sim/src/session.rs
+@@ -1109,6 +1109,8 @@ pub struct World {
+     pub world_ft: f64,
+     pub rules: Mtm2Rules,
+     pub physics: PhysicsModel,
++    pub mtm_handbrake: bool,
++    pub mtm_physics_enhancements: bool,
+     /// 4x4 Evolution's rules under its physics (`rules` is their `base`).
+     pub evo_rules: Option<EvoRules>,
+     /// The CPR Skill Level's aids for the player (Options, Advanced; game/cpr-driver.js `cprAids`).
+@@ -1323,6 +1325,10 @@ pub struct Session {
+     ext_touches: Vec<(usize, usize)>,
+     ext_held: Vec<bool>,
+     scratch_grounds: Vec<(usize, Near)>,
++    scratch_listed: Vec<usize>,
++    scratch_box_pairs: PairBuffers,
++    scratch_laps: Vec<u32>,
++    scratch_segments: Vec<usize>,
+     /// Loose Wheels' runtime, a mutator beside any mode (`createMutatorSession`), and the loose boxes the runtimes throw
+     /// (Combat's and Loose Wheels' lost wheels, the JS's `movableBoxes`): listed, stepped and met as the level's are,
+     /// after them, the mode's before the mutator's.
+@@ -1755,6 +1761,8 @@ impl Session {
+             world_ft,
+             rules,
+             physics,
++            mtm_handbrake: init.mtm_handbrake.unwrap_or(true),
++            mtm_physics_enhancements: init.mtm_physics_enhancements.unwrap_or(true),
+             evo_rules,
+             cpr_player_aids: cpr_aids(init.cpr_skill.as_deref()),
+             ai_behaviour,
+@@ -2219,6 +2227,10 @@ impl Session {
+             scratch_near: Vec::new(),
+             scratch_positions: Vec::new(),
+             scratch_grounds: Vec::new(),
++            scratch_listed: Vec::new(),
++            scratch_box_pairs: PairBuffers::default(),
++            scratch_laps: Vec::new(),
++            scratch_segments: Vec::new(),
+             extension: None,
+             net_authority: init.net.as_ref().and_then(|n| n.authority.clone()),
+             out_of_race,
+@@ -3317,7 +3329,7 @@ impl Session {
+             }
+         }
+         if self.before.len() < self.stirring.len() * 6 {
+-            self.before = vec![0.0; self.stirring.len() * 12];
++            self.before.resize(self.stirring.len() * 12, 0.0);
+         }
+         for (j, &k) in self.stirring.iter().enumerate() {
+             pose_into(&self.level_boxes[k], &mut self.before, j * 6);
+@@ -3481,10 +3493,12 @@ impl Session {
+     fn race_step(&mut self) {
+         let dt = self.world.step;
+         let race = self.race.as_mut().expect("a race");
+-        let laps_before: Vec<u32> = race.trucks.iter().map(|rt| rt.laps).collect();
++        self.scratch_laps.clear();
++        self.scratch_laps.extend(race.trucks.iter().map(|rt| rt.laps));
+         // The missed-checkpoint helicopter is decided here, not in the race rules, so a racer can drive back through
+         // the gate; the segment each truck was on is the one the rules would lift it toward.
+-        let segment_before: Vec<usize> = self.trucks.iter().map(|t| t.state.ap.segment).collect();
++        self.scratch_segments.clear();
++        self.scratch_segments.extend(self.trucks.iter().map(|t| t.state.ap.segment));
+         // Each truck's recovery context follows its segment, as the rules' own call kept it.
+         if race_started(race) && race.summit.is_none() {
+             let env = Env { world: &self.world, boxes: &self.level_boxes, meta: &self.box_meta, reversed: self.reversed, obstacle_grid: None };
+@@ -3513,7 +3527,7 @@ impl Session {
+                     _ => crate::miss_hold::near_checkpoint(pos, &cp.detector.pos, cp.detector.radius, r),
+                 }
+             });
+-            let (hold, report) = crate::miss_hold::update_miss_hold(self.miss_holds[i], rt.state == 3, rt.checkpoint, near, segment_before[i]);
++            let (hold, report) = crate::miss_hold::update_miss_hold(self.miss_holds[i], rt.state == 3, rt.checkpoint, near, self.scratch_segments[i]);
+             self.miss_holds[i] = hold;
+             if let (Some(segment), false) = (report, rt.player) {
+                 missed_checkpoint(&env, &mut self.trucks[i], segment);
+@@ -3521,7 +3535,7 @@ impl Session {
+         }
+         // The game's `bonusLaps` (0x485afc): a lap closed in first place is a lap led, for the points.
+         for (i, rt) in race.trucks.iter().enumerate() {
+-            if rt.laps > laps_before[i] && rt.place == 1 {
++            if rt.laps > self.scratch_laps[i] && rt.place == 1 {
+                 self.laps_led[i] += 1;
+             }
+         }
+@@ -3698,19 +3712,20 @@ impl Session {
+             shift_up: self.keys.shift_up,
+             shift_down: self.keys.shift_down,
+         };
++        let mtm = matches!(w.physics, PhysicsModel::Mtm2 | PhysicsModel::Cp4);
++        t.state.controls.mtm_physics_enhancements = !mtm || w.mtm_physics_enhancements;
+         apply_keyboard(&mut t.state.controls, &keys, &ctx);
+         if let Some(j) = joystick {
+             apply_joystick(&mut t.state.controls, j, &ctx);
+         }
+-        // An Evolution truck's handbrake: under its own physics the game's (rear brakes locked, rear grip a tenth);
+-        // under MTM physics the rear brakes locked.
+-        if t.evo_vehicle {
+-            let handbrake = self.keys.handbrake || joystick_handbrake;
+-            match &mut t.model {
+-                TruckModel::Evo(p) => p.state.handbrake = handbrake,
+-                _ if handbrake => t.state.controls.brake_rear = 1.0,
+-                _ => {}
+-            }
++        // Local experimental extension: enable the existing handbrake input for MTM physics too.
++        let handbrake = self.keys.handbrake || joystick_handbrake;
++        t.state.controls.handbrake = handbrake && go && matches!(&t.model, TruckModel::Mtm2)
++            && (!mtm || w.mtm_handbrake);
++        match &mut t.model {
++            TruckModel::Evo(p) => p.state.handbrake = handbrake,
++            TruckModel::Cpr(_) if handbrake && go => t.state.controls.brake_rear = 1.0,
++            _ => {}
+         }
+         // The Drive Mode key (0x489a90): the transfer case 2WD, 4WD High, 4WD Low and round, under Evo physics; a
+         // vehicle without four-wheel drive (drive_type 0) stays in 2WD.
+@@ -4249,6 +4264,10 @@ impl Session {
+                 }
+             }
+             TruckModel::Mtm2 => {
++                if matches!(w.physics, PhysicsModel::Mtm2 | PhysicsModel::Cp4) {
++                    t.state.controls.mtm_physics_enhancements = w.mtm_physics_enhancements;
++                    if !w.mtm_handbrake { t.state.controls.handbrake = false; }
++                }
+                 step_truck(&mut t.state, &t.params, &ctx, dt);
+             }
+         }
+@@ -4908,7 +4927,8 @@ impl Session {
+         let rules_owned = self.world.rules.clone();
+         let mut grounds = std::mem::take(&mut self.scratch_grounds);
+         grounds.clear();
+-        let mut listed = Vec::new();
++        let mut listed = std::mem::take(&mut self.scratch_listed);
++        listed.clear();
+         for ti in 0..n {
+             self.trucks[ti].near.clear();
+             if self.trucks[ti].state.heli_timer > 0.0 {
+@@ -5048,6 +5068,7 @@ impl Session {
+         // (worker/box-pairs.js): only the pairs that can meet, in the full loops' order.
+         self.box_pairs_step(&grounds);
+         self.scratch_grounds = grounds;
++        self.scratch_listed = listed;
+     }
+ 
+     fn box_pairs_step(&mut self, grounds: &[(usize, Near)]) {
+@@ -5062,8 +5083,16 @@ impl Session {
+             };
+             (sb.pos, sb.radius, sb.dynamic)
+         };
+-        let mut moving: Vec<PairRef> = Vec::new();
+-        let mut still: Vec<PairRef> = Vec::new();
++        let mut buffers = std::mem::take(&mut self.scratch_box_pairs);
++        buffers.clear();
++        self.box_pairs_with_buffers(grounds, &mut buffers, dt, pos_r);
++        self.scratch_box_pairs = buffers;
++    }
++
++    fn box_pairs_with_buffers(&mut self, grounds: &[(usize, Near)], buffers: &mut PairBuffers, dt: f64,
++        pos_r: impl Fn(&Session, PairRef) -> ([f64; 3], f64, bool),
++    ) {
++        let PairBuffers { moving, still, near, mp, sp, pairs } = buffers;
+         if self.world.chain_fast {
+             // The list's still boxes that matter are those within a mover's reach.
+             let with_grounds: &[(usize, Near)] = if self.chain.list_any { grounds } else { &[] };
+@@ -5086,8 +5115,7 @@ impl Session {
+                 return;
+             }
+             let lc = self.world.list_cells;
+-            let mut near: Vec<usize> = Vec::new();
+-            for m in moving.clone() {
++            for &m in moving.iter() {
+                 let (p, r, _) = pos_r(self, m);
+                 let found = Session::still_around(&mut self.chain, lc, p[0], p[2], r, false);
+                 for o in found {
+@@ -5096,10 +5124,9 @@ impl Session {
+                     }
+                 }
+             }
+-            let mut level: Vec<usize> = near;
+-            level.extend(self.chain.listed_live.iter().copied().filter(|&k| !self.level_boxes[k].dynamic));
+-            level.sort_unstable();
+-            still.extend(level.into_iter().map(PairRef::Level));
++            near.extend(self.chain.listed_live.iter().copied().filter(|&k| !self.level_boxes[k].dynamic));
++            near.sort_unstable();
++            still.extend(near.iter().copied().map(PairRef::Level));
+             still.extend((0..self.loose.len()).filter(|&k| !self.loose[k].sim.dynamic).map(PairRef::Loose));
+             for &(ti, x) in with_grounds {
+                 if !pos_r(self, PairRef::Other(ti, x)).2 {
+@@ -5147,14 +5174,13 @@ impl Session {
+             let (p, r, _) = pos_r(s, b);
+             PairBox { x: p[0], z: p[2], radius: r }
+         };
+-        let mp: Vec<PairBox> = moving.iter().map(|&b| pb(self, b)).collect();
+-        let sp: Vec<PairBox> = still.iter().map(|&b| pb(self, b)).collect();
++        mp.extend(moving.iter().map(|&b| pb(self, b)));
++        sp.extend(still.iter().map(|&b| pb(self, b)));
+         let mut scratch = std::mem::take(&mut self.box_pairs);
+         let rules = self.world.rules.clone();
+-        let mut pairs: Vec<(usize, usize, bool)> = Vec::new();
+-        for_each_box_pair(&mp, &sp, &mut scratch, |i, j, s| pairs.push((i, j, s)));
++        for_each_box_pair(mp, sp, &mut scratch, |i, j, s| pairs.push((i, j, s)));
+         self.box_pairs = scratch;
+-        for (i, j, is_still) in pairs {
++        for &(i, j, is_still) in pairs.iter() {
+             let a = moving[i];
+             let b = if is_still { still[j] } else { moving[j] };
+             self.collide_box_pair(a, b, dt, &rules);
+@@ -5206,6 +5232,28 @@ enum PairRef {
+     Special(usize),
+ }
+ 
++// Reused per-step broad-phase buffers; pair generation and resolution order are unchanged.
++#[derive(Default)]
++struct PairBuffers {
++    moving: Vec<PairRef>,
++    still: Vec<PairRef>,
++    near: Vec<usize>,
++    mp: Vec<PairBox>,
++    sp: Vec<PairBox>,
++    pairs: Vec<(usize, usize, bool)>,
++}
++
++impl PairBuffers {
++    fn clear(&mut self) {
++        self.moving.clear();
++        self.still.clear();
++        self.near.clear();
++        self.mp.clear();
++        self.sp.clear();
++        self.pairs.clear();
++    }
++}
++
+ // ---- Multiplayer (docs/MULTIPLAYER.md, MONSTER_EXE_ANALYSIS.md 14.4) ----
+ 
+ fn wrap_pi_atan(a: f64) -> f64 {
+@@ -6501,7 +6549,7 @@ impl Session {
+         let x = m[0] * dx + m[3] * dy + m[6] * dz;
+         let z = m[2] * dx + m[5] * dy + m[8] * dz;
+         let f = *footprint.get_or_insert_with(|| {
+-            let pts: Vec<[f64; 3]> = if params.scrape_points.is_empty() { params.hubs.to_vec() } else { params.scrape_points.clone() };
++            let pts: &[[f64; 3]] = if params.scrape_points.is_empty() { &params.hubs } else { &params.scrape_points };
+             let ext = |k: usize, lo: bool| pts.iter().map(|p| p[k]).fold(if lo { f64::INFINITY } else { f64::NEG_INFINITY }, if lo { min } else { max });
+             [ext(0, true) - 1.0, ext(0, false) + 1.0, ext(2, true) - 1.0, ext(2, false) + 1.0]
+         });
+diff --git a/crates/omc-ui/src/bitmap/context.rs b/crates/omc-ui/src/bitmap/context.rs
+index 81d974db2fa93c9eaf4cd103f9de703c036e5916..db6fdbfb59fec83a8942f43c12c54ce6369cb800 100644
+--- a/crates/omc-ui/src/bitmap/context.rs
++++ b/crates/omc-ui/src/bitmap/context.rs
+@@ -185,6 +185,7 @@ pub enum MenuAction {
+     StartRace(RaceRequest),
+     /// The Options dialog (egui).
+     OpenOptions,
++    ToggleFullscreen,
+     /// The Options dialog on one extension's settings (the Races screen's Settings beside Mode).
+     OpenExtensionOptions(String),
+     /// The Web Page button: openmtm2.github.io in the system's browser.
+@@ -246,6 +247,7 @@ pub struct MenuContext<'a> {
+     pub results: Option<&'a RaceResults>,
+     /// The name and version the About screen and the start show (`product.rs`).
+     pub product: (&'a str, &'a str),
++    pub fullscreen: bool,
+     /// The installed game's build, when the exe could be read.
+     pub exe_version: Option<&'a str>,
+     /// The truck preview a screen wants drawn this frame.
+diff --git a/crates/omc-ui/src/bitmap/screens/drivers.rs b/crates/omc-ui/src/bitmap/screens/drivers.rs
+index ff4883c3000adb1167b25e91a9fd57fff6d02328..09e010882314f74c9d2ac26260ad05e49aa35ef9 100644
+--- a/crates/omc-ui/src/bitmap/screens/drivers.rs
++++ b/crates/omc-ui/src/bitmap/screens/drivers.rs
+@@ -13,7 +13,7 @@ use super::Screen;
+ use crate::bitmap::context::{MenuContext, PreviewControl, PreviewRequest};
+ use crate::bitmap::menus::Nav;
+ use crate::bitmap::stage::{frame, BarAction, FrameSpec};
+-use crate::bitmap::ui::{colors, FontKind, Ui};
++use crate::bitmap::ui::{colors, Align, FontKind, Ui, SOFT_SHADOW};
+ use omc_rules::profile::MAX_NAME_LENGTH;
+ 
+ pub const DIFFICULTIES: [&str; 3] = ["Rookie", "Intermediate", "Professional"];
+@@ -82,6 +82,10 @@ impl Screen for Drivers {
+             ctx.data.dirty.profiles = true;
+         }
+         if let Some((file, _)) = trucks.get(at) {
++            if let Some(truck) = ctx.catalog.truck(file) {
++                let pod = format!("POD: {}", truck.pod.replace('/', "\\"));
++                ui.text_in_shadowed(FontKind::Px(10), [230.0, 182.0, 366.0, 16.0], &pod, colors::WHITE, Align::Right, SOFT_SHADOW);
++            }
+             let rect = [354.0, 199.0, 242.0, 184.0];
+             let drag = ui.drag_area("drivers.preview", rect);
+             let control = PreviewControl { drag: drag.map_or(0.0, |d| d[0]), held: drag.is_some(), zoom: ui.wheel_over(rect) };
+diff --git a/crates/omc-ui/src/bitmap/screens/manual.json b/crates/omc-ui/src/bitmap/screens/manual.json
+index c95c104ff90d66f4422a1e6227be083178108bb6..5de1170e2e1dedd2039875e79db683f01af31c3a 100644
+--- a/crates/omc-ui/src/bitmap/screens/manual.json
++++ b/crates/omc-ui/src/bitmap/screens/manual.json
+@@ -136,10 +136,6 @@
+        [
+         "1 - 9, 0",
+         "Pick one of the ten views"
+-       ],
+-       [
+-        "Backspace",
+-        "Look back while held"
+        ]
+       ]
+      }
+@@ -161,7 +157,7 @@
+     "id": "cab",
+     "title": "Looking around from the cab",
+     "body": [
+-     "In the cockpit view, hold a View key to look out of the side windows or the back; let go to look ahead again. With the head turned you see only the cab, as the game drew it.",
++     "In the cockpit, the right stick or Camera keys set the head angle. Let go to look straight ahead again. Hold View Backward to look behind; let go to look forward. View Forward and Recenter Camera return the view to the centre.",
+      {
+       "keys": [
+        [
+@@ -172,12 +168,24 @@
+         "viewRight",
+         "Look right"
+        ],
++       [
++        "cameraUp",
++        "Look up"
++       ],
+        [
+         "cameraDown",
+-        "Look behind"
++        "Look down"
+        ],
+        [
+-        "cameraUp",
++        "viewForward",
++        "Look forward"
++       ],
++       [
++        "viewBackward",
++        "Look behind while held"
++       ],
++       [
++        "toggleMirror",
+         "Rear-view mirror on and off"
+        ]
+       ]
+@@ -191,7 +199,7 @@
+     "body": [
+      "Chase Near and Chase Far follow the truck from behind, nearer or farther. Chase Front, Left and Right look at it from those sides, and the two Big views fill the screen with it.",
+      "BlimpCam watches from the blimp over the course. RaceCam picks the trackside camera nearest the truck, as television does.",
+-     "The Camera key, or a digit, picks a view. In a chase view the View keys swing the camera round the truck and tilt it; choosing a view puts it back.",
++     "The Camera key, or a digit, picks a view. The Camera direction keys and right stick rotate the external camera; releasing them keeps the selected angle. View Forward and View Backward switch directions, and Recenter Camera resets the angle for that camera mode.",
+      {
+       "keys": [
+        [
+@@ -209,6 +217,18 @@
+        [
+         "cameraDown",
+         "Camera lower"
++       ],
++       [
++        "viewForward",
++        "Look forward"
++       ],
++       [
++        "viewBackward",
++        "Look backward"
++       ],
++       [
++        "recenterCamera",
++        "Reset camera angle"
+        ]
+       ]
+      },
+diff --git a/crates/omc-ui/src/bitmap/screens/net_kit.rs b/crates/omc-ui/src/bitmap/screens/net_kit.rs
+index b7aa54bcc28e64567666782136a9d9dc0c083b5f..784b242915889afbdd6e57edd67b70ab9edf5c79 100644
+--- a/crates/omc-ui/src/bitmap/screens/net_kit.rs
++++ b/crates/omc-ui/src/bitmap/screens/net_kit.rs
+@@ -148,6 +148,7 @@ pub mod test_support {
+                 race_config: &mut self.race_config,
+                 results: None,
+                 product: ("OMC", "0"),
++                fullscreen: false,
+                 exe_version: None,
+                 preview: None,
+                 preview_second: None,
+diff --git a/crates/omc-ui/src/bitmap/screens/races.rs b/crates/omc-ui/src/bitmap/screens/races.rs
+index f75ff4e51cf5bc9d24e9f24028f855d1811921d5..b14d044f0cdc71079308062a6aa7edd3e23ed664 100644
+--- a/crates/omc-ui/src/bitmap/screens/races.rs
++++ b/crates/omc-ui/src/bitmap/screens/races.rs
+@@ -351,6 +351,8 @@ impl Screen for Races {
+             }
+         }
+         let track = self.track(ctx).cloned().unwrap_or(track);
++        let pod = format!("POD: {}", track.pod.replace('/', "\\"));
++        ui.text_in_shadowed(FontKind::Px(10), [42.0, 331.0, 554.0, 16.0], &pod, colors::WHITE, Align::Left, SOFT_SHADOW);
+         // An extension's length is its setting, which Options may have changed meanwhile.
+         if let (Some(l), false) = (ext::extension_length(&ctx.data.settings.extensions, self.extension()), ui.editing_text("races.laps").is_some()) {
+             self.laps = l.to_string();
+diff --git a/crates/omc-ui/src/bitmap/screens/start.rs b/crates/omc-ui/src/bitmap/screens/start.rs
+index 8619b9aac0eeba66c23b968a29dc0ec4fcef59ea..dbc7465e4d7abf698716d21c59aeb885a12cb30c 100644
+--- a/crates/omc-ui/src/bitmap/screens/start.rs
++++ b/crates/omc-ui/src/bitmap/screens/start.rs
+@@ -4,10 +4,10 @@
+ //! yellow one. The modern stage's photo is the browser build's own asset and is not drawn.
+ 
+ use super::Screen;
+-use crate::bitmap::context::MenuContext;
++use crate::bitmap::context::{MenuContext, MenuAction};
+ use crate::bitmap::menus::Nav;
+ use crate::bitmap::stage::{frame, Bar, FrameSpec};
+-use crate::bitmap::ui::Ui;
++use crate::bitmap::ui::{Ui, ButtonStyle};
+ 
+ pub struct Start;
+ 
+@@ -15,6 +15,12 @@ impl Screen for Start {
+     fn ui(&mut self, ui: &mut Ui, ctx: &mut MenuContext) -> Nav {
+         let title = ctx.product.0.to_string();
+         let out = frame(ui, ctx, &FrameSpec { title: &title, plain_title: true, backdrop: Some("START"), bar: Bar::Start, ..Default::default() });
++        let options = ctx.tr("Options");
++        let label = ctx.tr(if ctx.fullscreen { "Windowed" } else { "Fullscreen" });
++        let right = 10.0 + ui.utility_rect(10.0, &options)[2] + 8.0;
++        if ui.button("start.fullscreen", ui.utility_rect(right, &label), &label, ButtonStyle::Utility, true) {
++            ctx.actions.push(MenuAction::ToggleFullscreen);
++        }
+         if let Some(a) = out.action {
+             return Nav::Bar(a);
+         }
+diff --git a/crates/omc-ui/src/panels/options.rs b/crates/omc-ui/src/panels/options.rs
+index 049a5281f3962ffce5dc7b24ae3c7b894f77ac58..2c5297dd0dfc83bd40e4704d10681a60cd80e3aa 100644
+--- a/crates/omc-ui/src/panels/options.rs
++++ b/crates/omc-ui/src/panels/options.rs
+@@ -15,7 +15,7 @@ use omc_rules::about::{build_kind, resolve_skin};
+ use omc_rules::cameras::{short_view_choices, short_views, CAMERA_SYSTEMS};
+ use omc_rules::extension_settings::{clamp_number, extension_by_id, json_number, set_extension_setting, settings_for_extension, ExtKind, EXTENSIONS};
+ use omc_rules::graphics::{apply_graphics, detect_graphics, GraphicsChoice, Hardware, GRAPHICS_HINT, GRAPHICS_PRESETS, RENDER_SCALES};
+-use omc_rules::input::bindings::{code_label, conflict_for, default_keys, merge_bindings, ACTIONS};
++use omc_rules::input::bindings::{code_label, merge_bindings, ACTIONS};
+ use omc_rules::input::pad_bindings::{bind_pad_button, merge_pad_bindings, new_press, pad_actions, pad_button_label};
+ use omc_rules::options_lists::*;
+ use omc_rules::race_setup::{cpu_names, ordinal, CPU_NAMES, CPU_NAME_MAX, START_PLACES};
+@@ -180,12 +180,10 @@ impl OptionsPanel {
+             return true;
+         }
+         let mut bindings = merge_bindings(Some(&self.draft.bindings));
+-        if let Some(other) = conflict_for(&bindings, code, action) {
+-            let mut left: Vec<String> = bindings.keys(other).iter().filter(|c| *c != code).cloned().collect();
+-            if left.is_empty() {
+-                left = default_keys(other).iter().map(|c| c.to_string()).filter(|c| c != code).collect();
++        for (&other, keys) in &mut bindings.0 {
++            if other != action {
++                keys.retain(|c| c != code);
+             }
+-            bindings.0.insert(other, left);
+         }
+         bindings.0.insert(action, vec![code.to_string()]);
+         self.draft.bindings = bindings.0.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+@@ -326,6 +324,8 @@ impl OptionsPanel {
+                 .response
+                 .on_hover_text(t.s(physics_model(s.physics.as_str()).note));
+         });
++        toggle(ui, &t.s("Enable MTM Handbrake"), &mut s.mtm_handbrake, Some(&t.s("MTM physics only; from the next race")));
++        toggle(ui, &t.s("Enable MTM Physics Enhancements"), &mut s.mtm_physics_enhancements, Some(&t.s("MTM launch torque and enhanced wheelspin; bug fixes remain enabled; from the next race")));
+         toggle(ui, &t.s("Automatic gears"), &mut s.auto_shift, None);
+         if toggle(ui, &t.s("Crash damage"), &mut s.crash_damage, Some(&t.s("Trucks dent where they are hit"))) && !s.crash_damage {
+             // Wheels damage goes with it.
+@@ -505,7 +505,7 @@ impl OptionsPanel {
+             muted(ui, &t.s(&self.note));
+             let bindings = merge_bindings(Some(&self.draft.bindings));
+             for action in ACTIONS {
+-                let text = if self.listening == Some(action.id) { "...".to_string() } else { bindings.keys(action.id).iter().map(|c| code_label(c)).collect::<Vec<_>>().join(" / ") };
++                let text = if self.listening == Some(action.id) { "...".to_string() } else if bindings.keys(action.id).is_empty() { t.s("Unassigned") } else { bindings.keys(action.id).iter().map(|c| code_label(c)).collect::<Vec<_>>().join(" / ") };
+                 let picked = row(ui, &t.s(action.label), None, |ui| ui.selectable_label(self.listening == Some(action.id), text).clicked());
+                 if picked {
+                     self.listening = Some(action.id);
+@@ -724,7 +724,6 @@ impl OptionsPanel {
+             }
+             3 => {
+                 toggle(ui, &t.s("3D cockpit"), &mut s.cockpit3d, h("Community Patch 4's 3D cockpit in the cockpit view, where the install has its cockpit.pod: a modelled cab with moving needles, wheel and shifter, gear lamps and a rear-view mirror. A truck gets it if its TRK names a cockpit or its instrument cluster is powerbig or richford; the others keep the 2D cockpit. From the next race").as_deref());
+-                toggle(ui, &t.s("Smooth cockpit look"), &mut s.cockpit_look, h("Community Patch 4's smooth cockpit look: in the 3D cockpit a gamepad's right stick looks round the cab, up to 150 degrees to each side and 35 up or down, and the view eases back ahead when it is let go").as_deref());
+                 choose(ui, "opt-cp4-coll", &t.s("CP4 collisions"), &mut s.cp4_collision, &[(Cp4Collision::Triangles, t.s("Triangles")), (Cp4Collision::Classic, t.s("Classic boxes"))], h("Under the CommPatch4 physics: props meet the trucks by their own shapes, as Community Patch 4 does, or by the boxes round them, as Monster Truck Madness 2 does. From the next race").as_deref());
+                 toggle(ui, &t.s("CP4 substeps offline"), &mut s.cp4_substeps_offline, h("Under the CommPatch4 physics: each 40 ms tick runs as four 10 ms steps offline too, as Community Patch 4 always does online. From the next race").as_deref());
+                 toggle(ui, &t.s("Roofed arenas lit as outdoors"), &mut s.cp4_shadow_shells, h("Community Patch 4 beta 0.53's outside light: with Smooth textures, while the camera is inside a big roofed building (500 ft or more across, its roof covering 70% of it), the building casts no sun shadow, so the trucks and the floor under it are lit as in the open. The building is still drawn. From the next race").as_deref());
+@@ -1326,6 +1325,11 @@ mod tests {
+         assert_eq!(now.keys("brake"), [accelerate[0].clone()]);
+         assert!(!now.keys("accelerate").contains(&accelerate[0]));
+         assert!(!now.keys("accelerate").is_empty());
++        panel.listening = Some("brake");
++        assert!(panel.capture_key("KeyB"));
++        let now = merge_bindings(Some(&panel.draft.bindings));
++        assert!(now.keys("handbrake").is_empty());
++        assert_eq!(now.keys("brake"), ["KeyB"]);
+         assert!(panel.unsaved());
+         panel.listening = Some("left");
+         assert!(panel.capture_key("Escape"));
+diff --git a/crates/openmetalcrush/Cargo.toml b/crates/openmetalcrush/Cargo.toml
+index 3805fd369a33acb956f27211688d67d272b0fe7f..cd1fb111e06a52e91b06a4ddd5d8f8a852fbad5f 100644
+--- a/crates/openmetalcrush/Cargo.toml
++++ b/crates/openmetalcrush/Cargo.toml
+@@ -20,7 +20,6 @@ winit.workspace = true
+ gilrs.workspace = true
+ crossbeam-channel.workspace = true
+ serde_json = "1"
+-libc.workspace = true
+ # The egui panels (Options, POD manager, Setup, console, error dialog): their input from the window, native file and
+ # message dialogs.
+ omc-ui = { path = "../omc-ui" }
+@@ -32,6 +31,10 @@ egui = { workspace = true }
+ egui-winit = { version = "0.37.0", default-features = false, features = ["clipboard"] }
+ rfd = "0.18.0"
+ 
++[target.'cfg(unix)'.dependencies]
++# Local error-report timestamps and peak resident memory are Unix-only.
++libc.workspace = true
++
+ [build-dependencies]
+ # The Windows exe's version information and icon (build.rs, Windows targets only; llvm-rc in the cross build).
+ embed-resource = "=3.0.12"
+diff --git a/crates/openmetalcrush/src/app.rs b/crates/openmetalcrush/src/app.rs
+index 7b1992331c4a0566e8c18aa100fb85f590fce999..5b8d5f7e0cc26c6b11f95ae779111710ef591f9c 100644
+--- a/crates/openmetalcrush/src/app.rs
++++ b/crates/openmetalcrush/src/app.rs
+@@ -282,8 +282,6 @@ pub struct App {
+     looks: crate::track_scene::RaceLooks,
+     /// The rear-view mirror's frames (race.js `mirrorTick`: drawn every other one).
+     mirror_tick: u32,
+-    /// Community Patch 4's smooth cockpit look, yaw and pitch (game/cockpit3d.js `stepCockpitLook`).
+-    cockpit_look: (f64, f64),
+     /// The drag tree's lamps as last painted (render/drag-tree-lamps.js `shown`).
+     tree_shown: Option<[u32; 2]>,
+     /// The lamps' blink and spin clock, ms (race.js `lampClockMs`).
+@@ -426,7 +424,6 @@ impl App {
+             last_camera: ([0.0; 3], [0.0, 0.0, 1.0]),
+             looks: Default::default(),
+             mirror_tick: 0,
+-            cockpit_look: (0.0, 0.0),
+             tree_shown: None,
+             lamp_clock_ms: 0.0,
+             net: None,
+@@ -742,7 +739,7 @@ impl App {
+             Some(r) => {
+                 let sim = &r.sim;
+                 let mut ask = |c: Command| sim.ask(c);
+-                self.gold.key_down(&name, repeat, chord, shift, (weather, mask), &mut ask)
++                self.gold.key_down(&name, repeat, chord, shift, (weather, mask), &b, &mut ask)
+             }
+             None => Default::default(),
+         };
+@@ -784,6 +781,14 @@ impl App {
+             }
+             return;
+         }
++        if b.is("recenterCamera", &name) && !combination {
++            self.rig.recenter_camera();
++            return;
++        }
++        if !combination && (b.is("viewForward", &name) || b.is("viewBackward", &name)) {
++            self.rig.select_direction(b.is("viewBackward", &name));
++            return;
++        }
+         // A watched race: B the free camera, Left and Right the truck watched (not in GOLD's slew mode).
+         if self.watching && !combination {
+             if name == "KeyB" && self.flyer.is_some() {
+@@ -947,14 +952,8 @@ impl App {
+                 }
+             }
+         }
+-        // View Forward in the full cockpit, facing forward, switches the rear-view mirror (0x4ed1c0), kept for the next
+-        // races as CP4 keeps it (monster.ini mirrorOn).
+-        if b.is("cameraUp", &name) && !repeat {
+-            let turn = self.rig.cockpit_turn(self.view_keys()) as u32;
+-            if omc_rules::hud::cockpit::view_forward_switches_mirror(self.rig.view, self.dash_mode(), turn, self.gold.claims(&name, chord)) {
+-                self.shell.settings.mirror_on = !self.shell.settings.mirror_on;
+-                self.save_settings();
+-            }
++        if b.is("toggleMirror", &name) && !repeat {
++            self.toggle_rearview_mirror();
+         }
+         // The Drag beam lines key (I): the strip's lines on the ground, kept for the next races.
+         if b.is("dragBeams", &name) && !repeat && self.looks_has_beams() {
+@@ -966,15 +965,12 @@ impl App {
+         }
+     }
+ 
+-    /// The View keys held (race.js `cockpitTurn`'s inputs).
+-    fn view_keys(&self) -> ViewKeys {
+-        ViewKeys {
+-            view_left: self.keyboard.held("viewLeft"),
+-            view_right: self.keyboard.held("viewRight"),
+-            camera_up: self.keyboard.held("cameraUp"),
+-            camera_down: self.keyboard.held("cameraDown"),
+-            shift: false,
+-            look_back: self.keyboard.is_down("Backspace"),
++    /// The mirror is independent of the View Forward binding.
++    fn toggle_rearview_mirror(&mut self) {
++        let turn = self.rig.cockpit_panel_turn();
++        if omc_rules::hud::cockpit::view_forward_switches_mirror(self.rig.view, self.dash_mode(), turn, false) {
++            self.shell.settings.mirror_on = !self.shell.settings.mirror_on;
++            self.save_settings();
+         }
+     }
+ 
+@@ -1347,7 +1343,27 @@ impl App {
+         let ps = &self.pad_settings;
+         let pad = self.pads.pad().filter(|_| driving_pad);
+         let pad_sample = self.gamepad.sample(pad, ps.pedals, &ps.bindings, ps.dead_zone);
+-        let pad_tilt = self.gamepad.camera(pad, &ps.bindings).tilt;
++        let camera_input = driving_pad && self.prompt.is_none() && !self.chat.as_ref().is_some_and(|c| c.typing);
++        let pad_camera = self.gamepad.camera(pad.filter(|_| camera_input), &ps.bindings);
++        let pad_tilt = pad_camera.tilt;
++        // The pad's camera buttons are sampled independently of the keyboard bindings.
++        let camera_held = |id: &str| self.keyboard.held(id) || pad.is_some_and(|p| {
++            omc_rules::input::pad_bindings::pad_held(&p.pressed, ps.bindings.buttons(id))
++        });
++        let camera_keys = if camera_input {
++            ViewKeys {
++                view_left: camera_held("viewLeft"),
++                view_right: camera_held("viewRight"),
++                camera_up: camera_held("cameraUp"),
++                camera_down: camera_held("cameraDown"),
++                shift: self.keyboard.is_down("ShiftLeft") || self.keyboard.is_down("ShiftRight"),
++                look_forward: camera_held("viewForward"),
++                // External direction changes are latched on the press, not while held.
++                look_back: self.rig.view == 0 && camera_held("viewBackward"),
++            }
++        } else {
++            ViewKeys::default()
++        };
+         let held = self.keyboard.sample();
+         let mut drive = drive_input(held, pad_sample, ps.steering);
+         // The harness's rescues (`OMC_SHOT_HELI=n`, with --bench only): the helicopter key pressed n times through the
+@@ -1601,14 +1617,7 @@ impl App {
+             }
+             let tf = &frame.trucks[target];
+             let watched = WatchedTruck { pos: watched_pos, matrix: shown[target].matrix, yaw: tf.yaw, course: tf.course, speed: tf.speed };
+-            let keys = ViewKeys {
+-                view_left: self.keyboard.held("viewLeft"),
+-                view_right: self.keyboard.held("viewRight"),
+-                camera_up: self.keyboard.held("cameraUp"),
+-                camera_down: self.keyboard.held("cameraDown"),
+-                shift: self.keyboard.is_down("ShiftLeft") || self.keyboard.is_down("ShiftRight"),
+-                look_back: self.keyboard.is_down("Backspace"),
+-            };
++            let keys = camera_keys;
+             let terrain = self.terrain.as_ref();
+             let height = |x: f64, z: f64| terrain.map(|t| terrain_height_at(t, x, z)).unwrap_or(0.0);
+             // The views follow what is drawn (race.js `ground = scenery.surfaceAt`): the drawn ground with Smooth terrain.
+@@ -1633,7 +1642,7 @@ impl App {
+             // CP4 beta 0.54 hotfix 4's chase cameras and the surface models (race.js `surfaces: surfaceSight`).
+             let sight = self.surface_models.as_deref().map(|m| move |a: [f64; 3], b: [f64; 3]| m.segment_hit(&a, &b));
+             let world = CameraWorld { height: &drawn_height, straights: &self.straights, centroid, surfaces: sight.as_ref().map(|f| f as omc_rules::cameras::BlockedFn) };
+-            let mut view = self.rig.frame(&watched, keys, pad_tilt, if self.frozen { 0.0 } else { dt }, &world);
++            let mut view = self.rig.frame_with_pad_turn(&watched, keys, pad_tilt, pad_camera.turn, if self.frozen { 0.0 } else { dt }, &world);
+             // The free camera of a watched race flies instead (ui/fly-controller.js `step`, `apply`).
+             if let Some(f) = self.flyer.as_mut().filter(|f| f.enabled()) {
+                 f.set_blocked(self.paused || self.finish_sent || self.shell.blocks_game_input());
+@@ -1642,7 +1651,7 @@ impl App {
+             }
+             // Community Patch 4's 3D cockpit in place of the 2D one, where the truck the camera is on has one (race.js
+             // `placeCameraNow`, render/cockpit3d.js `placeCamera`): its own eye and lens, the head turned by the View
+-            // keys and the smooth look ([Control] cockpitLook: the right stick, in the 3D cockpit only).
++            // keys and the self-centring right-stick look, shared with the fallback cockpit.
+             let flying = self.flyer.as_ref().is_some_and(|f| f.enabled());
+             let cockpit = (self.rig.view == 0 && dash_mode == 0 && !flying && self.shell.settings.cockpit3d)
+                 .then(|| self.slot_models.get(target).and_then(|m| self.looks.truck_cockpits.get(*m).copied().flatten()))
+@@ -1651,16 +1660,13 @@ impl App {
+             match cockpit {
+                 Some(k) => {
+                     let layout = &self.looks.cockpit_layouts[k];
+-                    let driving_pad = !self.paused && self.replay.is_none() && !self.shell.blocks_game_input();
+-                    let stick = self.pads.pad().filter(|_| driving_pad).map(|pad| self.gamepad.camera(Some(pad), &self.pad_settings.bindings)).map(|c| (c.turn, c.tilt));
+-                    self.cockpit_look = if self.shell.settings.cockpit_look { omc_rules::cockpit3d::step_cockpit_look(self.cockpit_look, stick, if self.frozen { 0.0 } else { dt }) } else { (0.0, 0.0) };
+-                    let turn = self.rig.cockpit_turn(keys) / 65536.0 * std::f64::consts::TAU;
++                    let (turn, (yaw, pitch)) = self.rig.cockpit_angles();
+                     let eye = layout.eye.unwrap_or(omc_rules::cockpit3d::DEFAULT_EYE);
+-                    let e = omc_rules::cockpit3d::cockpit_camera(&shown[target].matrix, watched_pos, eye, turn, self.cockpit_look.0, self.cockpit_look.1);
++                    let e = omc_rules::cockpit3d::cockpit_camera(&shown[target].matrix, watched_pos, eye, turn, yaw, pitch);
+                     view = omc_rules::camera_rig::CameraView { position: e.position, forward: e.forward, up: e.up, fov_deg: omc_rules::cockpit3d::layout_vertical_fov(layout) };
+                     seated = Some((k, turn, e));
+                 }
+-                None => self.cockpit_look = (0.0, 0.0),
++                None => {},
+             }
+             // GOLD's Z-mode zoom (ui/gold-mode.js `setZoom`, three.js `camera.zoom`).
+             let zoom = self.gold.zoom();
+@@ -1778,6 +1784,26 @@ impl App {
+         let mut pools = crate::race_looks::ground_pools(&pool_trucks, self.shell.settings.truck_lamps, self.weather, camera.position);
+         // The sparks' light in the dark (tire-effects.js `sparkLight`), with "Rich particles" in a race begun in it.
+         pools.extend(self.effects.as_ref().and_then(|fx| fx.spark_light()));
++        // Custom patch: reserve at most four rear lights, nearest the camera first.
++        let mut rear_pools = Vec::new();
++        if self.shell.settings.truck_lamps {
++            let daylight = omc_rules::weather::weather_look(self.weather).light;
++            let mut rear = Vec::new();
++            for (i, pose) in shown.iter().enumerate() {
++                let Some(list) = self.slot_models.get(i).and_then(|&m| self.looks.truck_lamps.get(m)) else { continue };
++                let tf = frame.trucks.get(i);
++                let state = omc_rules::truck_lights::LampState {
++                    lamps: self.lamps.get(i).copied().unwrap_or(0),
++                    braking: tf.is_some_and(|t| t.brake_rear > omc_rules::truck_lights::BRAKE_ON),
++                    reverse: tf.is_some_and(|t| t.gear == 2),
++                    ..Default::default()
++                };
++                rear.extend(crate::race_looks::rear_pools(pose, list, &state, self.body_dents.knocks(i), daylight, self.lamp_clock_ms));
++            }
++            let distance = |p: &omc_render::renderer::PoolLight| (p.position[0] as f64 - camera.position[0]).hypot(p.position[2] as f64 + camera.position[2]);
++            rear.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
++            rear_pools.extend(rear.into_iter().take(4));
++        }
+         // The lamps, the cockpit the view sits in, the mirror and the drag tree (`race_looks`).
+         self.lamp_clock_ms += if self.paused { 0.0 } else { dt * 1000.0 };
+         let knocks: Vec<&[omc_rules::truck_lights::Knock]> = (0..shown.len()).map(|i| self.body_dents.knocks(i)).collect();
+@@ -1792,17 +1818,10 @@ impl App {
+                 slot_models: &self.slot_models,
+                 camera: &camera,
+                 seated,
+-                cockpit_look: self.cockpit_look,
++                cockpit_look: self.rig.cockpit_angles().1,
+                 view: self.rig.view,
+                 dash_mode,
+-                turn: self.rig.cockpit_turn(ViewKeys {
+-                    view_left: self.keyboard.held("viewLeft"),
+-                    view_right: self.keyboard.held("viewRight"),
+-                    camera_up: self.keyboard.held("cameraUp"),
+-                    camera_down: self.keyboard.held("cameraDown"),
+-                    shift: false,
+-                    look_back: self.keyboard.is_down("Backspace"),
+-                }) as u32,
++                turn: self.rig.cockpit_panel_turn(),
+                 flying: self.flyer.as_ref().is_some_and(|f| f.enabled()) || fly_by,
+                 fly_by,
+                 lamp_switches: &self.lamps,
+@@ -1824,14 +1843,6 @@ impl App {
+         let board_strings = self.shell.strings();
+         let race_skill = omc_rules::loading_bar::race_and_skill(&self.name, difficulty, &|tag, args| board_strings.t(tag, args));
+         let cockpit_mode = dash_mode;
+-        let view_keys = ViewKeys {
+-            view_left: self.keyboard.held("viewLeft"),
+-            view_right: self.keyboard.held("viewRight"),
+-            camera_up: self.keyboard.held("cameraUp"),
+-            camera_down: self.keyboard.held("cameraDown"),
+-            shift: false,
+-            look_back: self.keyboard.is_down("Backspace"),
+-        };
+         // A name tag behind a hill or a building is not drawn (`name_sight`).
+         let terrain = self.terrain.as_ref();
+         let sight_height = |x: f64, z: f64| terrain.map(|t| terrain_height_at(t, x, z)).unwrap_or(f64::NEG_INFINITY);
+@@ -1875,13 +1886,14 @@ impl App {
+             speed_ft: watched.map(|t| t.speed).unwrap_or(0.0),
+             rpm: watched.map(|t| t.rpm).unwrap_or(0.0),
+             gear: watched.map(|t| t.gear).unwrap_or(3),
++            instruments_on: self.lamps.get(target).copied().unwrap_or(0) != 0,
+             gears: watched.map(|t| t.gears).unwrap_or(3),
+             // The indicator: the player's Evo vehicle's transfer case, shown all along (not with the camera flown free).
+             drive: self.shown_transfer.filter(|_| self.player_evo && !(self.flyer.as_ref().is_some_and(|f| f.enabled()) || fly_by)),
+             steer: shown.get(target).map(|p| p.steer).unwrap_or(0.0),
+             view: self.rig.view,
+             cockpit_mode,
+-            look: self.rig.cockpit_turn(view_keys) as u32,
++            look: self.rig.cockpit_panel_turn(),
+             flying: self.flyer.as_ref().is_some_and(|f| f.enabled()) || fly_by,
+             // The panels' FPS counter shows the rate where they are up; the HUD's own in a race without them.
+             fps: self.fps_shown.filter(|_| self.shell.ui.is_none()),
+@@ -1963,6 +1975,7 @@ impl App {
+                 sun: self.enhanced.then_some(omc_render::renderer::SunDraw { test: sun_test.map(|h| omc_render::sun_flare::SunTest { height_at: h, wraps: true, world_ft: self.world_ft }), flare: self.shell.settings.sun_flare }),
+                 contact: &contact,
+                 pools: &pools,
++                rear_pools: &rear_pools,
+                 // The classic ground's lit twin in the weathers that light the lamps (weather-scene.js `set`).
+                 ground_lit: omc_rules::weather::weather_look(self.weather).headlights,
+                 // What the extension mode does to the trucks, its loose wheels and Time Attack's ghost (race_scene).
+@@ -2950,7 +2963,7 @@ impl App {
+     /// button presses and lets go of its action's first key (Y Helicopter, X Camera, A Dashboard, B Map, Start Pause,
+     /// D-pad up Drive Mode by default). Otherwise the keys it holds are let go, and on the instant replay B is Escape.
+     fn pad_race_keys(&mut self, driving: bool, event_loop: &ActiveEventLoop) {
+-        use omc_rules::input::pad_bindings::{pad, pad_key_changes};
++        use omc_rules::input::pad_bindings::{pad, pad_key_changes, PAD_CAMERA_ACTIONS};
+         let captured = self.shell.ui.as_ref().is_some_and(|u| u.pad_captured());
+         let Some(now) = self.pads.pad().map(|p| p.pressed.clone()) else {
+             self.pad_prev.clear();
+@@ -2962,6 +2975,24 @@ impl App {
+         }
+         if driving {
+             for (action, down) in pad_key_changes(&self.pad_settings.bindings, &self.pad_prev, &now) {
++                if PAD_CAMERA_ACTIONS.contains(&action) {
++                    // Continuous controls are read from the pad each frame. Only the discrete actions need edges.
++                    if down && !self.chat.as_ref().is_some_and(|c| c.typing) && self.prompt.is_none() {
++                        match action {
++                            "recenterCamera" => self.rig.recenter_camera(),
++                            "viewForward" => self.rig.select_direction(false),
++                            "viewBackward" => self.rig.select_direction(true),
++                            _ => {}
++                        }
++                    }
++                    continue;
++                }
++                if action == "toggleMirror" {
++                    if down && !self.chat.as_ref().is_some_and(|c| c.typing) && self.prompt.is_none() {
++                        self.toggle_rearview_mirror();
++                    }
++                    continue;
++                }
+                 let Some(code) = self.keyboard.bindings().keys(action).first().cloned() else { continue };
+                 if down {
+                     self.pad_held_keys.push(code.clone());
+diff --git a/crates/openmetalcrush/src/gold.rs b/crates/openmetalcrush/src/gold.rs
+index 1d134470380b728d6256c6e1c491cadb55731e11..bc05d5e64bdb2481ef6cc42a173f1d9dea19daf4 100644
+--- a/crates/openmetalcrush/src/gold.rs
++++ b/crates/openmetalcrush/src/gold.rs
+@@ -70,6 +70,7 @@ pub struct Gold {
+     typed: String,
+     down: HashSet<String>,
+     hold_way: f64,
++    hold_key: Option<String>,
+     held_for: f64,
+     /// The pad's D-pad zoom held (`padZoom`): -1 out, +1 in, 0 none; and for how long.
+     pad_way: f64,
+@@ -78,19 +79,11 @@ pub struct Gold {
+     pub shots: u32,
+ }
+ 
+-fn is_zoom_out(code: &str) -> bool {
+-    code == "Minus" || code == "NumpadSubtract"
+-}
+-
+-fn is_zoom_in(code: &str) -> bool {
+-    code == "Equal" || code == "NumpadAdd"
+-}
+-
+ impl Gold {
+     /// `saved_zoom`: the option's zoom kept from the last race (`settings.zModeZoom`).
+     pub fn new(z_cameras: bool, saved_zoom: f64) -> Gold {
+         let zoom_value = if z_cameras { kept_zoom(saved_zoom).unwrap_or(ZOOM_ONE) } else { ZOOM_ONE };
+-        Gold { gold: false, fps: false, slew: false, autopilot: 0, z_mode: false, zoom_value, z_cameras, typed: String::new(), down: HashSet::new(), hold_way: 0.0, held_for: 0.0, pad_way: 0.0, pad_for: 0.0, frame_s: 1.0 / 60.0, shots: 0 }
++        Gold { gold: false, fps: false, slew: false, autopilot: 0, z_mode: false, zoom_value, z_cameras, typed: String::new(), down: HashSet::new(), hold_way: 0.0, hold_key: None, held_for: 0.0, pad_way: 0.0, pad_for: 0.0, frame_s: 1.0 / 60.0, shots: 0 }
+     }
+ 
+     /// The view's zoom factor (`camera.zoom`).
+@@ -137,13 +130,13 @@ impl Gold {
+ 
+     /// A key went down (`onKeyDown`). `chord`: Ctrl or Alt held. `ask` runs a session command and answers.
+     pub fn key_down(
+-        &mut self, code: &str, repeat: bool, chord: bool, shift: bool, weather: (i32, Option<u32>), ask: &mut dyn FnMut(Command) -> Option<CommandResult>,
++        &mut self, code: &str, repeat: bool, chord: bool, shift: bool, weather: (i32, Option<u32>), bindings: &omc_rules::input::bindings::Bindings, ask: &mut dyn FnMut(Command) -> Option<CommandResult>,
+     ) -> GoldKey {
+         let (weather, weather_mask) = weather;
+         let mut out = GoldKey::default();
+         self.down.insert(code.to_string());
+         if repeat {
+-            out.taken = self.hold_way != 0.0 && (is_zoom_out(code) || is_zoom_in(code));
++            out.taken = self.hold_way != 0.0 && self.hold_key.as_deref() == Some(code);
+             return out;
+         }
+         if !chord {
+@@ -170,17 +163,19 @@ impl Gold {
+         }
+         if self.z_keys() {
+             let zoom_key = !chord && (self.z_mode || shift);
+-            if zoom_key && is_zoom_out(code) {
++            if zoom_key && bindings.is("cameraUp", code) {
+                 self.set_zoom(self.zoom_value + ZOOM_STEP, &mut out);
+                 self.hold_way = -1.0;
++                self.hold_key = Some(code.to_string());
+                 self.held_for = 0.0;
+                 out.flash = Some(self.zoom_text());
+                 out.taken = true;
+                 return out;
+             }
+-            if zoom_key && is_zoom_in(code) {
++            if zoom_key && bindings.is("cameraDown", code) {
+                 self.set_zoom(self.zoom_value - ZOOM_STEP, &mut out);
+                 self.hold_way = 1.0;
++                self.hold_key = Some(code.to_string());
+                 self.held_for = 0.0;
+                 out.flash = Some(self.zoom_text());
+                 out.taken = true;
+@@ -254,8 +249,9 @@ impl Gold {
+ 
+     pub fn key_up(&mut self, code: &str) {
+         self.down.remove(code);
+-        if (self.hold_way < 0.0 && is_zoom_out(code)) || (self.hold_way > 0.0 && is_zoom_in(code)) || code.starts_with("Shift") {
++        if self.hold_key.as_deref() == Some(code) || code.starts_with("Shift") {
+             self.hold_way = 0.0;
++            self.hold_key = None;
+         }
+     }
+ 
+@@ -284,6 +280,7 @@ impl Gold {
+             let shift = self.down.contains("ShiftLeft") || self.down.contains("ShiftRight");
+             if self.hold_way != 0.0 && !(self.z_keys() && (self.z_mode || shift)) {
+                 self.hold_way = 0.0;
++                self.hold_key = None;
+             }
+             let mut way = 0.0;
+             if self.hold_way != 0.0 {
+@@ -366,7 +363,7 @@ mod tests {
+     fn typed(g: &mut Gold, word: &str, ask: &mut dyn FnMut(Command) -> Option<CommandResult>) -> GoldKey {
+         let mut last = GoldKey::default();
+         for c in word.chars() {
+-            last = g.key_down(&format!("Key{c}"), false, false, false, (0, None), ask);
++            last = g.key_down(&format!("Key{c}"), false, false, false, (0, None), &omc_rules::input::bindings::merge_bindings(None), ask);
+             g.key_up(&format!("Key{c}"));
+         }
+         last
+@@ -385,10 +382,10 @@ mod tests {
+             r
+         };
+         let mut g = Gold::new(false, ZOOM_ONE);
+-        assert_eq!(g.key_down("KeyT", false, true, false, (0, None), &mut ask), GoldKey::default(), "nothing without GOLD");
++        assert_eq!(g.key_down("KeyT", false, true, false, (0, None), &omc_rules::input::bindings::merge_bindings(None), &mut ask), GoldKey::default(), "nothing without GOLD");
+         assert_eq!(typed(&mut g, "GOLD", &mut ask).flash.as_deref(), Some("GOLD on"));
+-        assert_eq!(g.key_down("KeyT", false, true, false, (0, None), &mut ask).flash.as_deref(), Some("Autopilot: full autopilot"));
+-        g.key_down("KeyY", false, true, false, (0, None), &mut ask);
++        assert_eq!(g.key_down("KeyT", false, true, false, (0, None), &omc_rules::input::bindings::merge_bindings(None), &mut ask).flash.as_deref(), Some("Autopilot: full autopilot"));
++        g.key_down("KeyY", false, true, false, (0, None), &omc_rules::input::bindings::merge_bindings(None), &mut ask);
+         assert!(g.slew);
+         assert!(g.claims("Digit4", false));
+         assert_eq!(g.slew_input(3).map(|s| s.truck), Some(Some(3)));
+@@ -397,19 +394,37 @@ mod tests {
+         assert!(sent.iter().any(|s| s == "Autopilot(Some(0))") && sent.iter().any(|s| s == "Slew(Some(false))"));
+     }
+ 
++    #[test]
++    fn z_zoom_follows_remapped_view_keys() {
++        let mut saved = std::collections::BTreeMap::new();
++        saved.insert("cameraUp".to_string(), vec!["Home".to_string()]);
++        saved.insert("cameraDown".to_string(), vec!["End".to_string()]);
++        let bindings = omc_rules::input::bindings::merge_bindings(Some(&saved));
++        let mut g = Gold::new(false, ZOOM_ONE);
++        g.z_mode = true;
++        let mut ask = |_: Command| None;
++        assert!(!g.key_down("Minus", false, false, false, (0, None), &bindings, &mut ask).taken);
++        assert!(g.key_down("Home", false, false, false, (0, None), &bindings, &mut ask).taken);
++        assert_eq!(g.zoom_value, ZOOM_ONE + ZOOM_STEP);
++        g.key_up("Home");
++        assert_eq!(g.hold_way, 0.0);
++        assert!(g.key_down("End", false, false, false, (0, None), &bindings, &mut ask).taken);
++        assert_eq!(g.zoom_value, ZOOM_ONE);
++    }
++
+     #[test]
+     fn z_mode_zooms_in_the_games_steps() {
+         let mut ask = |_: Command| None;
+         let mut g = Gold::new(false, ZOOM_ONE);
+         typed(&mut g, "GOLD", &mut ask);
+-        g.key_down("KeyZ", false, false, false, (0, None), &mut ask);
++        g.key_down("KeyZ", false, false, false, (0, None), &omc_rules::input::bindings::merge_bindings(None), &mut ask);
+         assert!(g.z_mode);
+-        let k = g.key_down("Equal", false, false, false, (0, None), &mut ask);
++        let k = g.key_down("Equal", false, false, false, (0, None), &omc_rules::input::bindings::merge_bindings(None), &mut ask);
+         assert!(k.taken);
+         assert_eq!(g.zoom_value, ZOOM_ONE - ZOOM_STEP);
+-        g.key_down("KeyZ", false, false, false, (0, None), &mut ask);
++        g.key_down("KeyZ", false, false, false, (0, None), &omc_rules::input::bindings::merge_bindings(None), &mut ask);
+         assert_eq!(g.zoom_value, ZOOM_ONE, "leaving Z mode puts the view's zoom back");
+-        let w = g.key_down("KeyW", false, true, false, (0, None), &mut ask);
++        let w = g.key_down("KeyW", false, true, false, (0, None), &omc_rules::input::bindings::merge_bindings(None), &mut ask);
+         assert_eq!(w.acts, vec![GoldAct::Weather(omc_rules::weather::next_weather(0, None))]);
+     }
+ }
+diff --git a/crates/openmetalcrush/src/hud_art.rs b/crates/openmetalcrush/src/hud_art.rs
+index 2f7c171f8f38a8a312c313b5082d0960b969c1c7..f8716e7b203fd4bda004d9c6ad1248706657cba4 100644
+--- a/crates/openmetalcrush/src/hud_art.rs
++++ b/crates/openmetalcrush/src/hud_art.rs
+@@ -36,6 +36,7 @@ pub struct CockpitArt {
+     pub panels: HashMap<&'static str, SpriteImage>,
+     pub wheel: HashMap<String, SpriteImage>,
+     pub shifter: HashMap<&'static str, SpriteImage>,
++    pub shifter_backlit: HashMap<&'static str, SpriteImage>,
+     pub shift_light: Option<SpriteImage>,
+     pub mirror: Option<SpriteImage>,
+     /// ring, arrowGreen, arrowRed, dotGreen, dotRed.
+@@ -112,6 +113,73 @@ fn stem_of(name: &str) -> String {
+     upper.strip_suffix(".RAW").unwrap_or(&upper).to_string()
+ }
+ 
++/// The 2D shifter's old red highlight, separated from static red artwork by comparing all six frames.
++fn red_signal(px: &[u8]) -> u8 {
++    if px[3] < 128 || px[0] < 65 { return 0; }
++    px[0].saturating_sub(px[1].max(px[2]))
++}
++
++fn recolor_shifter(
++    shaded: &HashMap<&'static str, SpriteImage>,
++    source: &HashMap<&'static str, SpriteImage>,
++) -> (HashMap<&'static str, SpriteImage>, HashMap<&'static str, SpriteImage>) {
++    use omc_rules::cockpit3d::GEAR_KEYS;
++    use omc_rules::hud::gauges::gear_color;
++    let Some(first) = source.get("P") else { return (shaded.clone(), shaded.clone()); };
++    let n = first.rgba.len();
++    // Do not guess at the highlight's location if a custom cockpit lacks any of its frames.
++    if GEAR_KEYS.iter().any(|k| source.get(*k).is_none_or(|img| img.rgba.len() != n || img.width != first.width || img.height != first.height)
++        || shaded.get(*k).is_none_or(|img| img.rgba.len() != n || img.width != first.width || img.height != first.height)) {
++        return (shaded.clone(), shaded.clone());
++    }
++    let mut masks = vec![None; n / 4];
++    let mut peaks = [0u8; 6];
++    for (i, mask) in masks.iter_mut().enumerate() {
++        let mut signals = [0u8; 6];
++        for (g, key) in GEAR_KEYS.iter().enumerate() {
++            signals[g] = red_signal(&source[*key].rgba[4 * i..4 * i + 4]);
++        }
++        if let Some((g, &best)) = signals.iter().enumerate().max_by_key(|(_, v)| *v) {
++            let other = signals.iter().enumerate().filter(|(j, _)| *j != g).map(|(_, &v)| v).max().unwrap_or(0);
++            let strength = best.saturating_sub(other);
++            if best >= 45 && strength >= 32 {
++                *mask = Some((g, strength));
++                peaks[g] = peaks[g].max(strength);
++            }
++        }
++    }
++    let mut day = HashMap::new();
++    let mut night = HashMap::new();
++    for (g, key) in GEAR_KEYS.into_iter().enumerate() {
++        let img = &shaded[key];
++        let mut active = img.rgba.as_ref().clone();
++        for (i, &mask) in masks.iter().enumerate() {
++            let Some((legend, strength)) = mask else { continue; };
++            if legend != g { continue; }
++            let start = i * 4;
++            if u16::from(strength) * 100 >= u16::from(peaks[g]) * 60 {
++                active[start..start + 3].copy_from_slice(&gear_color(g as i32 + 1));
++            } else {
++                // Remove the weak fringe only where the other frames agree on the
++                // original background. Leave ambiguous moving lever pixels alone.
++                let other: Vec<&[u8]> = GEAR_KEYS.iter().enumerate().filter(|(j, _)| *j != g)
++                    .map(|(_, k)| &shaded[*k].rgba[start..start + 4]).collect();
++                if let Some(&base) = other.iter().find(|&&px| other.iter().filter(|&&p| p == px).count() >= 3) {
++                    active[start..start + 4].copy_from_slice(base);
++                } else {
++                    let col = gear_color(g as i32 + 1).map(|v| ((u16::from(v) * u16::from(source[key].rgba[start]) + 127) / 255) as u8);
++                    active[start..start + 3].copy_from_slice(&col);
++                }
++            }
++        }
++        let image = SpriteImage { id: next_id(), width: img.width, height: img.height, rgba: Arc::new(active) };
++        // No inactive backlighting; both headlight states share the same image.
++        day.insert(key, image.clone());
++        night.insert(key, image);
++    }
++    (day, night)
++}
++
+ /// `loadCockpit`.
+ fn cockpit(vfs: &PodSet, weather: i32) -> Option<CockpitArt> {
+     let layout = parse_cockpit_layout(&read(vfs, "DATA\\POWERBIG.480")?)?;
+@@ -144,7 +212,10 @@ fn cockpit(vfs: &PodSet, weather: i32) -> Option<CockpitArt> {
+     let wheel = omc_rules::hud::cockpit::wheel_keys().into_iter().filter_map(|k| sprite(&format!("{base}{k}"), ww, wh, true).map(|i| (k, i))).collect();
+     let [_, _, sw, sh] = layout.shifter_rect;
+     let shifter_base = layout.shifter.to_uppercase();
+-    let shifter = ["P", "R", "N", "1", "2", "3"].into_iter().filter_map(|k| sprite(&format!("{shifter_base}{k}"), sw, sh, true).map(|i| (k, i))).collect();
++    let keys = omc_rules::cockpit3d::GEAR_KEYS;
++    let original = keys.into_iter().filter_map(|k| sprite(&format!("{shifter_base}{k}"), sw, sh, true).map(|i| (k, i))).collect();
++    let source = keys.into_iter().filter_map(|k| sprite(&format!("{shifter_base}{k}"), sw, sh, false).map(|i| (k, i))).collect();
++    let (shifter, shifter_backlit) = recolor_shifter(&original, &source);
+     let [_, _, lw, lh] = layout.shift_light_rect;
+     let shift_light = sprite(&stem_of(&layout.shift_light), lw, lh, false);
+     let mirror = layout.mirrors.first().and_then(|m| sprite(&stem_of(&m.bitmap), m.bitmap_rect[2], m.bitmap_rect[3], false));
+@@ -152,5 +223,37 @@ fn cockpit(vfs: &PodSet, weather: i32) -> Option<CockpitArt> {
+         .into_iter()
+         .filter_map(|(k, stem, w, h)| sprite(stem, w, h, true).map(|i| (k, i)))
+         .collect();
+-    Some(CockpitArt { layout, panels, wheel, shifter, shift_light, mirror, finder })
++    Some(CockpitArt { layout, panels, wheel, shifter, shifter_backlit, shift_light, mirror, finder })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use omc_rules::cockpit3d::GEAR_KEYS;
++    use omc_rules::hud::gauges::gear_color;
++
++    #[test]
++    fn shifter_frames_recolour_only_the_moving_legend() {
++        let frames: HashMap<_, _> = GEAR_KEYS.into_iter().enumerate().map(|(g, key)| {
++            let mut rgba = [10, 10, 10, 255].repeat(13);
++            rgba[4 * g..4 * g + 4].copy_from_slice(&[255, 0, 0, 255]);
++            // A constant red detail is not a selected gear.
++            rgba[24..28].copy_from_slice(&[255, 0, 0, 255]);
++            // A faint fringe at a separate pixel for each gear.
++            rgba[28 + 4*g..32 + 4*g].copy_from_slice(&[95, 0, 0, 255]);
++            (key, SpriteImage { id: next_id(), width: 13, height: 1, rgba: Arc::new(rgba) })
++        }).collect();
++        let (day, night) = recolor_shifter(&frames, &frames);
++        for (g, key) in GEAR_KEYS.into_iter().enumerate() {
++            assert_eq!(&day[key].rgba[4*g..4*g+3], &gear_color(g as i32 + 1));
++            assert_eq!(&night[key].rgba[4*g..4*g+3], &gear_color(g as i32 + 1));
++            assert_eq!(&day[key].rgba[24..28], &[255, 0, 0, 255]);
++            assert_eq!(&night[key].rgba[24..28], &[255, 0, 0, 255]);
++            let other = (g + 1) % 6;
++            assert_eq!(&day[key].rgba[4*other..4*other+3], &[10, 10, 10]);
++            assert_eq!(&night[key].rgba[4*other..4*other+3], &[10, 10, 10]);
++            assert_eq!(&day[key].rgba[28+4*g..32+4*g], &[10, 10, 10, 255]);
++            assert_eq!(day[key].rgba.as_ref(), night[key].rgba.as_ref());
++        }
++    }
+ }
+diff --git a/crates/openmetalcrush/src/menu_race.rs b/crates/openmetalcrush/src/menu_race.rs
+index 6a9c3736782d5a79524e399f56c4fe6858bbf7ee..c0bcef42f934c811b8e73111bd541e0a82c70d0f 100644
+--- a/crates/openmetalcrush/src/menu_race.rs
++++ b/crates/openmetalcrush/src/menu_race.rs
+@@ -147,6 +147,11 @@ pub fn build_with(
+         cpr_skill: settings.cpr_skill.as_str().to_string(),
+     };
+     let mut init = session_init(&build, &rules, req.difficulty as i32, &o)?;
++    // Free roam has no race runtime, countdown, lap scoring or finish.
++    if free_roam {
++        init.race = None;
++        init.checkpoint_gates = None;
++    }
+     if init.trucks.is_empty() {
+         return Err(format!("{} has no start grid.", track.name));
+     }
+diff --git a/crates/openmetalcrush/src/race_hud.rs b/crates/openmetalcrush/src/race_hud.rs
+index 90f28d9cdcf8c2ffef0254a2191a6aa2ae33db30..7d44d78ae1af9549f96b096c7d2f5ea80b376a8e 100644
+--- a/crates/openmetalcrush/src/race_hud.rs
++++ b/crates/openmetalcrush/src/race_hud.rs
+@@ -166,6 +166,8 @@ pub struct HudState<'a> {
+     pub speed_ft: f64,
+     pub rpm: f64,
+     pub gear: i32,
++    /// The watched truck's lamp switch, also driving the 2D shifter backlight.
++    pub instruments_on: bool,
+     /// The watched truck's forward gears (`gears`: an Evo vehicle's own), for the gear strip.
+     pub gears: i32,
+     /// The player's transfer case for the indicator over the gear strip (race.js `driveHud`): Some only for a 4x4
+@@ -335,6 +337,7 @@ impl RaceHud {
+             speed_ft: 0.0,
+             rpm: 0.0,
+             gear: 0,
++            instruments_on: false,
+             gears: 0,
+             drive: None,
+             steer: 0.0,
+@@ -905,12 +908,61 @@ fn gauges_draw(c: &mut Canvas, art: &HudArt, s: &HudState, scale: f64) {
+     let reading = if kph { gauges::kph_from_feet_per_second(s.speed_ft) } else { gauges::mph_from_feet_per_second(s.speed_ft) };
+     c.needle(art.needle.as_deref(), l.speedo[0], l.speedo[1], gauges::speed_angle(reading, kph), l.needle_r);
+     c.needle(art.needle.as_deref(), l.tacho[0], l.tacho[1], gauges::rpm_angle((s.rpm / 1000.0).max(0.0)), l.needle_r);
++    gear_indicator(c, art, s, k, l.gear);
++}
++
++/// OMC's gear strip alone uses the bundled smooth heading font at device resolution.
++/// Fit equally spaced cells to the largest actual label, not the legacy fixed 10-pixel pitch.
++fn gear_indicator(c: &mut Canvas, art: &HudArt, s: &HudState, scale: f64, [gx, gy, _]: [f64; 3]) {
++    use omc_ui::bitmap::ttf::{Family, Style, SystemFonts};
+     let items = gauges::gear_strip(s.gear, s.gears);
+-    let lit = gauges::gear_label(s.gear);
+-    let [gx, gy, pitch] = l.gear;
++    let active = gauges::gear_label(s.gear);
++    let (w, h) = c_size(c);
++    let font = SystemFonts::shared();
++    let bitmap = art.hud.as_deref();
++    let mut k = scale.min(h / 330.0).max(0.1);
++    let measure = |k: f64, item: &str| -> f64 {
++        if let Some(font) = &font {
++            let style = Style::new(Family::Heading, (19.0 * k) as f32, true, false);
++            f64::from(font.width(&style, item))
++        } else if let Some(font) = bitmap {
++            Canvas::width(font, item, k)
++        } else { 12.0 * k }
++    };
++    let cell = |k: f64| -> f64 {
++        items.iter().map(|t| measure(k, t)).fold(0.0, f64::max).max(14.0 * k) + 10.0 * k
++    };
++    let max_width = w * 0.46;
++    k *= (max_width / (cell(k) * items.len() as f64)).min(1.0);
++    let pitch = cell(k);
++    let style = Style::new(Family::Heading, (19.0 * k) as f32, true, false);
++    let line_height = font.as_ref().map_or_else(|| bitmap.map_or(20.0 * k, |f| f.line_height as f64 * k), |f| f64::from(f.line_height(&style)));
++    let top = (gy - line_height / 2.0).clamp(0.0, (h - line_height - 5.0 * k).max(0.0));
++    let mut quads = Vec::new();
++    let opacity = (255.0 * c.alpha.clamp(0.0, 1.0)).round() as u8;
+     for (i, item) in items.iter().enumerate() {
+         let x = gx + (i as f64 - (items.len() - 1) as f64 / 2.0) * pitch;
+-        label(c, item, x, gy, if *item == lit { [0xf4, 0xa5, 0xa5] } else { HUD_GREY });
++        let left = (x - measure(k, item) / 2.0).round();
++        let color = gauges::gear_color(i as i32 + 1);
++        let selected = *item == active;
++        let color = gauges::gear_brightness(color, if selected { 100 } else { 66 });
++        let shadow = k.max(1.0);
++        if let Some(font) = &font {
++            font.draw(&style, item, (left + shadow) as f32, (top + shadow) as f32, 1.0, [0.0, 0.0], [0, 0, 0, (u16::from(opacity) * 230 / 255) as u8], None, 0.0, &mut quads);
++            font.draw(&style, item, left as f32, top as f32, 1.0, [0.0, 0.0], [color[0], color[1], color[2], opacity], None, 0.0, &mut quads);
++        } else if let Some(font) = bitmap {
++            c.text(font, item, left + shadow, top + shadow, BLACK, k);
++            c.text(font, item, left, top, color, k);
++        }
++        if selected {
++            let half = (measure(k, item) / 2.0).max(4.0 * k);
++            let y = (top + line_height + k).min(h - 2.0 * k);
++            c.line([x - half, y + shadow], [x + half, y + shadow], 2.0 * k, BLACK, 0.8, true);
++            c.line([x - half, y], [x + half, y], 1.6 * k, color, 1.0, true);
++        }
++    }
++    for q in quads {
++        c.hud.shapes.push(omc_render::HudShape::Image { image: q.image, src: q.src, dst: q.dst, color: q.color });
+     }
+ }
+ 
+@@ -945,7 +997,8 @@ fn dashboard(c: &mut Canvas, cp: &CockpitArt, art: &HudArt, s: &HudState) {
+         c.image(img, place([r[0], r[1], img.width as f64, img.height as f64]));
+     }
+     let gear = ["", "P", "R", "N", "1", "2", "3"][s.gear.clamp(0, 6) as usize];
+-    if let Some(img) = cp.shifter.get(gear) {
++    let shifter = if s.instruments_on { &cp.shifter_backlit } else { &cp.shifter };
++    if let Some(img) = shifter.get(gear) {
+         let r = cp.layout.shifter_rect;
+         c.image(img, place([r[0], r[1], img.width as f64, img.height as f64]));
+     }
+diff --git a/crates/openmetalcrush/src/race_looks.rs b/crates/openmetalcrush/src/race_looks.rs
+index 193420719940e4d4b450e531674cac07070b4b18..ff5f8b1345d771605355855e1710c33d6aa867e4 100644
+--- a/crates/openmetalcrush/src/race_looks.rs
++++ b/crates/openmetalcrush/src/race_looks.rs
+@@ -208,10 +208,13 @@ pub fn frame_looks(cx: &LooksCx, mirror_tick: &mut u32) -> LooksFrame {
+         ];
+         let lit = c3::gear_index(gear);
+         out.cockpit = Some(CockpitDraw {
++            instruments_on: cx.lamp_switches.get(cx.target).copied().unwrap_or(0) != 0,
+             cockpit: k,
+             truck: cx.target,
+             turns,
+-            gear_lamp: layout.gear_lamps[lit].as_ref().and_then(|l| l.model.as_ref()).map(|_| lit),
++            // The printed selector needs the selected row even if a separate lamp model is absent.
++            // Custom layouts without a lamp have an empty draw for that row.
++            gear_lamp: Some(lit),
+             shift_light: c3::shift_light_lit(layout.shift_light.as_ref(), rpm) && layout.shift_light.as_ref().is_some_and(|l| l.model.is_some()),
+         });
+         // Its rear-view mirror, once View Forward has switched it on (`drawMirror`): where the mirror's corners fall on
+@@ -293,6 +296,33 @@ pub fn ground_pools(trucks: &[tl::PoolTruck], rich: bool, weather: i32, camera:
+         .collect()
+ }
+ 
++/// Custom patch: rear surface lights are independent of camera-facing lens sprites.
++/// Use the actual TRK lamp positions and aim down slightly to illuminate the road.
++pub fn rear_pools(pose: &TruckPose, list: &[tl::Lamp], state: &LampState, knocks: &[Knock], daylight: f64, clock_ms: f64) -> Vec<omc_render::renderer::PoolLight> {
++    let m = &pose.matrix;
++    let turn = |v: [f64; 3]| -> [f64; 3] { std::array::from_fn(|r| m[r * 3] * v[0] + m[r * 3 + 1] * v[1] + m[r * 3 + 2] * v[2]) };
++    let mut out = Vec::new();
++    for (i, lamp) in list.iter().enumerate() {
++        if !matches!(lamp.kind, 1 | 5) || !tl::blink_on(lamp, clock_ms) { continue; }
++        let level = tl::lamp_level(lamp, &LampState { cockpit: false, ..*state });
++        if level <= 0.0 { continue; }
++        let knock = knocks.get(i).copied().unwrap_or_default();
++        let at = turn(std::array::from_fn(|j| lamp.pos[j] + knock.pos[j]));
++        let dir = turn(tl::lamp_direction(std::f64::consts::PI + knock.heading, -0.55 + knock.pitch));
++        let position: [f64; 3] = std::array::from_fn(|j| pose.pos[j] + at[j]);
++        let target: [f64; 3] = std::array::from_fn(|j| position[j] + dir[j] * 10.0);
++        let (distance, intensity) = if lamp.kind == 5 { (45.0, 1.5) } else { (22.0, 1.2) };
++        out.push(omc_render::renderer::PoolLight {
++            position: f32s([position[0], position[1], -position[2]]),
++            target: f32s([target[0], target[1], -target[2]]),
++            angle: 1.35, penumbra: 1.0, distance, decay: 0.0,
++            intensity: (intensity * level * tl::headlight_reach(daylight)) as f32,
++            colour: f32s(tl::lamp_tone(lamp).unwrap_or([1.0; 3])),
++        });
++    }
++    out
++}
++
+ /// A drawn truck as the pools take it (race.js: `heading: p.euler[2]`, `lit: lamps[i] === 2`, its own lamps' pool and its
+ /// rotation).
+ pub fn pool_truck(pose: &TruckPose, lamps: u8, list: &[tl::Lamp]) -> tl::PoolTruck {
+@@ -308,6 +338,23 @@ mod tests {
+         TruckPose { pos: [0.0, 0.0, z], matrix: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], axles: [(0.0, 0.0); 2], steer: 0.0, rear_steer: 0.0, tire_angles: [0.0; 4] }
+     }
+ 
++    #[test]
++    fn rear_lights_follow_switch_brake_and_reverse_even_in_cockpit() {
++        let tail = tl::Lamp { kind: 1, pos: [2.0, 3.0, -8.0], ..Default::default() };
++        let reverse = tl::Lamp { kind: 5, ..tail };
++        let lamps = [tail, reverse];
++        let state = LampState { lamps: 2, cockpit: true, ..Default::default() };
++        let p = pose(0.0);
++        let running = rear_pools(&p, &lamps, &state, &[], 0.0, 0.0);
++        let braking = rear_pools(&p, &lamps, &LampState { braking: true, reverse: true, ..state }, &[], 0.0, 0.0);
++        assert_eq!(running.len(), 1);
++        assert_eq!(braking.len(), 2);
++        assert!(braking[0].intensity > running[0].intensity * 3.0);
++        assert!(braking[1].target[2] > braking[1].position[2]);
++        assert!(braking[1].target[1] < braking[1].position[1]);
++        assert!(rear_pools(&p, &lamps, &LampState::default(), &[], 0.0, 0.0).is_empty());
++    }
++
+     #[test]
+     fn the_pools_are_in_the_scene_only_while_a_lamp_is_lit() {
+         let head = tl::Lamp { kind: 0, pos: [1.0, 3.0, 8.0], cone_length: 75.0, cone_base: 0.5, cone_rim: 10.0, ..Default::default() };
+diff --git a/crates/openmetalcrush/src/race_settings.rs b/crates/openmetalcrush/src/race_settings.rs
+index 947032f968df596aec10f1a7b0041da2190395b9..b97851d1a3da48a97949fc322188d1fcf3bcdd5c 100644
+--- a/crates/openmetalcrush/src/race_settings.rs
++++ b/crates/openmetalcrush/src/race_settings.rs
+@@ -89,6 +89,8 @@ impl PadSettings {
+ /// truck drives itself; `player`: the player's grid slot.
+ pub fn apply_to_init(init: &mut SessionInit, s: &Settings, demo: bool, player: Option<usize>) {
+     init.auto_shift = Some(s.auto_shift);
++    init.mtm_handbrake = Some(s.mtm_handbrake);
++    init.mtm_physics_enhancements = Some(s.mtm_physics_enhancements);
+     init.shift_in_auto = s.shift_in_auto;
+     init.checkpoint_heli = s.checkpoint_heli;
+     init.steering_response = Some(s.steering_response as f64);
+diff --git a/crates/openmetalcrush/src/screens.rs b/crates/openmetalcrush/src/screens.rs
+index 59b8d1f97d10aa98fd9c7cfbd0440a7bbe62cee5..a742793d7b7be4948ed5c5d9dcb57c82da50b80b 100644
+--- a/crates/openmetalcrush/src/screens.rs
++++ b/crates/openmetalcrush/src/screens.rs
+@@ -44,7 +44,7 @@ use winit::application::ApplicationHandler;
+ use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+ use winit::event_loop::{ActiveEventLoop, ControlFlow};
+ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+-use winit::window::{Window, WindowId};
++use winit::window::{Fullscreen, Window, WindowId};
+ 
+ /// The menus' art, read from the mounted archives once and kept (the `images` cache of OpenMTM2's `ui/frame.js`).
+ struct ArtCache {
+@@ -466,6 +466,7 @@ impl Game {
+             race_config: &mut self.race_config,
+             results: self.results.as_ref(),
+             product: (crate::product::NAME, crate::product::VERSION),
++            fullscreen: self.window.as_ref().is_some_and(|w| w.fullscreen().is_some()),
+             exe_version: exe.as_deref(),
+             preview: None,
+             preview_second: None,
+@@ -740,6 +741,11 @@ impl Game {
+     fn menu_action(&mut self, a: MenuAction, event_loop: &ActiveEventLoop) {
+         match a {
+             MenuAction::StartRace(req) => self.start_loading(req),
++            MenuAction::ToggleFullscreen => {
++                if let Some(window) = &self.window {
++                    window.set_fullscreen(if window.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) });
++                }
++            }
+             MenuAction::OpenOptions => {
+                 let (Some(panels), Some(window), Some(renderer)) = (self.panels.as_mut(), self.window.as_ref(), self.renderer.as_ref()) else { return };
+                 let adapter = renderer.adapter_name().to_string();
+diff --git a/crates/openmetalcrush/src/track_scene.rs b/crates/openmetalcrush/src/track_scene.rs
+index be6f7e1a98e49abeba775ff42834fcbde03163d8..6e95e2a49fbbbacd1e3d5ac0836efd55e21405df 100644
+--- a/crates/openmetalcrush/src/track_scene.rs
++++ b/crates/openmetalcrush/src/track_scene.rs
+@@ -439,6 +439,72 @@ fn model_mesh_ordered(p: &mut Packer, r: &RenderData, model: &Model, look: Look)
+     (out, order)
+ }
+ 
++/// The headlight-on version of a 3D speedometer or tachometer needle. The needle is a separate model, so it
++/// can be self-lit without guessing its colour from a material's tint (textured parts normally have a white tint).
++/// Keep the original texture, alpha and geometry; dark hubs stay dark and painted red faces gain a brighter red.
++fn lit_cockpit_needle(mesh: &SceneMesh) -> SceneMesh {
++    let mut lit = mesh.clone();
++    for part in &mut lit.parts {
++        let mat = &mut part.material;
++        mat.lighting = Lighting::Unlit;
++        mat.weather_shade = false;
++        mat.emissive = 0;
++        mat.cp3 = None;
++        let [r, g, b, a] = mat.color;
++        if mat.texture.is_none() && r >= 24 && r > g.saturating_add(12) && r > b.saturating_add(12) {
++            mat.color = [r.max(220), g.min(35), b.min(35), a];
++        }
++    }
++    lit
++}
++
++/// Recognise the stock printed selector rather than assuming every custom cockpit uses the same UV layout.
++/// Both day and night cab materials inherit this flag; the shader recolours just the active dark ink.
++fn mark_printed_selector(cab: &mut SceneMesh, order: &[usize], model: &Model, r: &RenderData) -> bool {
++    if !model.name.eq_ignore_ascii_case("_DEFAULT_CP.BIN") { return false; }
++    let mut found = false;
++    for (part, &i) in cab.parts.iter_mut().zip(order) {
++        let m = &model.meshes[i];
++        if omc_assets::art::art_stem(&m.texture_name) != "CPD_SHIFT" || part.material.texture.is_none() { continue; }
++        // The shipped PNG is 512 square. Do not apply its row coordinates to an unrelated replacement texture.
++        if !m.texture.and_then(|id| r.textures.get(id)).is_some_and(|t| t.width == 512 && t.height == 512) { continue; }
++        part.material.gear_selector = true;
++        found = true;
++    }
++    found
++}
++
++/// Recolour just the dedicated gear-lamp models, never the cab, needles or physical lever.
++/// One normal-alpha pass per original part avoids an additive wash over the printed legend.
++fn colored_gear_lamp(mut mesh: SceneMesh, order: &[usize], gear: i32) -> SceneMesh {
++    use omc_rules::hud::gauges::gear_color;
++    // The general model converter can emit both glass and solid passes of the same face.
++    // A lamp needs just one pass. The sorted order puts the textured solid pass first, when present.
++    let mut seen = std::collections::HashSet::new();
++    let mut i = 0;
++    mesh.parts.retain(|_| { let keep = seen.insert(order[i]); i += 1; keep });
++    for part in &mut mesh.parts {
++        let mat = &mut part.material;
++        // Fallback for custom cockpits without the stock printed selector plate.
++        mat.texture = None;
++        let color = gear_color(gear);
++        mat.color = [color[0], color[1], color[2], 255];
++        mat.lighting = Lighting::Unlit;
++        mat.weather_shade = false;
++        mat.emissive = 0;
++        mat.cp3 = None;
++        mat.lamp = None;
++        mat.cutout = false;
++        mat.alpha_ref = 0;
++        // Keep the late overlay-style draw so the cab does not paint over the active indicator,
++        // but make it a normal alpha pass with a fully opaque flat colour.
++        mat.blended = true;
++        mat.additive = false;
++        mat.depth_write = Some(false);
++    }
++    mesh
++}
++
+ /// An animated model for the morph drawer (omc-render `evo_life`: the AI life's bird, the pterodactyl): its mesh as the
+ /// look draws a model, and each keyframe's positions and normals in the mesh's vertex order (the mesh's own for a still
+ /// model), for `count` instances.
+@@ -898,9 +964,36 @@ pub fn adapt_with(r: &RenderData, look: Look, sky_shown: bool, reflections: bool
+         };
+         let part = |p: &mut Packer, part: &Option<omc_rules::cockpit3d::Part>| part.as_ref().map(|x| (mesh(p, Some(&x.model), false), x.pivot));
+         let parts = [part(&mut p, &l.speedo), part(&mut p, &l.tach), part(&mut p, &l.wheel), part(&mut p, &l.shifter)];
+-        let gear_lamps = std::array::from_fn(|i| mesh(&mut p, l.gear_lamps[i].as_ref().and_then(|g| g.model.as_deref()), true));
+         let shift_light = mesh(&mut p, l.shift_light.as_ref().and_then(|g| g.model.as_deref()), true);
+-        scene.cockpits.push(CockpitModel { cab: mesh(&mut p, l.cab.as_deref(), false), parts, gear_lamps, shift_light });
++        // The default selector is a two-triangle plate with the letters and circles printed in CPD_SHIFT.
++        // Its separate lamp meshes are low-resolution approximations, not the original glyphs.
++        // Mark only the original plate, leaving the rest of the cab under normal lighting.
++        let (mut cab, order) = l.cab.as_deref().and_then(|n| c.model(n)).map(|m| model_mesh_ordered(&mut p, r, m, look)).unwrap_or_default();
++        let has_printed_selector = l.cab.as_deref().and_then(|n| c.model(n))
++            .is_some_and(|model| mark_printed_selector(&mut cab, &order, model, r));
++        // No separate lamp geometry on the original plate. Other cockpit layouts retain their previous lamps.
++        let gear_lamps = std::array::from_fn(|i| {
++            if has_printed_selector { return SceneMesh::default(); }
++            let Some(model) = l.gear_lamps[i].as_ref().and_then(|g| g.model.as_deref()).and_then(|n| c.model(n)) else { return SceneMesh::default(); };
++            let (lamp, order) = model_mesh_ordered(&mut p, r, model, look);
++            colored_gear_lamp(lamp, &order, i as i32 + 1)
++        });
++        // Alternate materials only: preserve the original geometry and the unlit-night appearance when lamps are off.
++        let mut lit_cab = cab.clone();
++        if let Some(model) = l.cab.as_deref().and_then(|n| c.model(n)) {
++            for (part, &i) in lit_cab.parts.iter_mut().zip(&order) {
++                let name = model.meshes[i].texture_name.to_ascii_uppercase();
++                let stem = name.rsplit(['\\', '/']).next().unwrap_or("").split('.').next().unwrap_or("");
++                if matches!(stem, "CPD_SPEEDO" | "CPD_TACH") {
++                    part.material.lighting = Lighting::Unlit;
++                    part.material.color = [190, 190, 190, part.material.color[3]];
++                    part.material.cp3 = None;
++                }
++            }
++        }
++        // Only the two instrument models have a lamp-on variant; the wheel and shifter are never changed.
++        let lit_needles = std::array::from_fn(|i| parts[i].as_ref().map(|(m, _)| lit_cockpit_needle(m)));
++        scene.cockpits.push(CockpitModel { cab, lit_cab, lit_needles, parts, gear_lamps, shift_light });
+     }
+     // The drag tree's face (render/drag-tree-lamps.js): the layer every material drawn with TRLFACE.RAW samples, which
+     // shines by itself; repainted as the tree runs.
+@@ -1156,6 +1249,79 @@ mod tests {
+         model_material(&mut Packer::default(), &RenderData::default(), &mesh, Look::Enhanced)
+     }
+ 
++    #[test]
++    fn printed_selector_marks_only_original_plate_in_both_cab_versions() {
++        use omc_assets::render_data::{ArtSource, Texture};
++        let r = RenderData { textures: vec![Texture { name: "CPD_SHIFT.RAW".into(), width: 512, height: 512, rgba: vec![], source: ArtSource::Png, has_alpha: false }], ..Default::default() };
++        let model = Model { name: "_DEFAULT_CP.BIN".into(), meshes: vec![
++            ModelMesh { texture_name: "CPD_SPEEDO.RAW".into(), ..Default::default() },
++            ModelMesh { texture_name: "CPD_SHIFT.RAW".into(), texture: Some(0), ..Default::default() },
++        ], ..Default::default() };
++        let material = Material { texture: Some(TextureRef { array: 0, layer: 0 }), lighting: Lighting::Smooth, ..Default::default() };
++        let part = MeshPart { first_index: 0, index_count: 0, material };
++        let mut cab = SceneMesh { parts: vec![part, part], ..Default::default() };
++        assert!(mark_printed_selector(&mut cab, &[0, 1], &model, &r));
++        assert_eq!(cab.parts[0].material, material);
++        assert_eq!(cab.parts[1].material, Material { gear_selector: true, ..material });
++        assert!(cab.clone().parts[1].material.gear_selector);
++        let custom = Model { name: "CUSTOM.BIN".into(), ..model };
++        let mut other = SceneMesh { parts: vec![part, part], ..Default::default() };
++        assert!(!mark_printed_selector(&mut other, &[0, 1], &custom, &r));
++        assert!(other.parts.iter().all(|p| !p.material.gear_selector));
++    }
++
++    #[test]
++    fn gear_lamp_material_draws_flat_untextured_symbol() {
++        let mut packer = Packer::default();
++        let texture = packer.add(3, 1, vec![vec![255, 0, 0, 255, 20, 0, 0, 255, 255, 0, 0, 0]]);
++        let material = Material { texture: Some(texture), blended: true, additive: true, color: [255, 0, 0, 128], ..Default::default() };
++        let part = MeshPart { first_index: 0, index_count: 0, material };
++        let mesh = SceneMesh { parts: vec![part.clone(), part], ..Default::default() };
++        let lamp = colored_gear_lamp(mesh, &[0, 0], 3);
++        assert_eq!(lamp.parts.len(), 1);
++        let mat = lamp.parts[0].material;
++        assert_eq!(mat.color, [55, 255, 95, 255]);
++        assert!(mat.blended && !mat.additive && !mat.writes_depth());
++        assert!(!mat.cutout && mat.alpha_ref == 0);
++        assert!(mat.texture.is_none());
++    }
++
++    #[test]
++    fn cockpit_needles_self_light_regardless_of_material_colour() {
++        let texture = TextureRef { array: 1, layer: 2 };
++        let materials = [
++            Material { color: [255; 4], texture: Some(texture), cutout: true, ..Default::default() },
++            Material { color: [120, 20, 15, 200], ..Default::default() },
++            Material { color: [30, 4, 4, 255], ..Default::default() },
++            Material { color: [200, 200, 200, 255], ..Default::default() },
++            Material { color: [12, 12, 12, 255], ..Default::default() },
++            Material { color: [160, 10, 10, 255], texture: Some(texture), ..Default::default() },
++        ].map(|m| Material { lighting: Lighting::Smooth, weather_shade: true, emissive: 4, cp3: Some(omc_render::Cp3::default()), ..m });
++        let original = SceneMesh {
++            positions: vec![0.0; materials.len() * 9],
++            uvs: vec![0.0; materials.len() * 6],
++            indices: (0..materials.len() as u32 * 3).collect(),
++            parts: materials.iter().enumerate().map(|(i, &material)| MeshPart { first_index: i as u32 * 3, index_count: 3, material }).collect(),
++            ..Default::default()
++        };
++        let lit = lit_cockpit_needle(&original);
++        assert_eq!(lit.positions, original.positions);
++        assert_eq!(lit.uvs, original.uvs);
++        assert_eq!(lit.indices, original.indices);
++        for (i, part) in lit.parts.iter().enumerate() {
++            let expected_color = match i {
++                1 => [220, 20, 15, 200],
++                2 => [220, 4, 4, 255],
++                _ => materials[i].color,
++            };
++            let expected = Material { color: expected_color, lighting: Lighting::Unlit, weather_shade: false, emissive: 0, cp3: None, ..materials[i] };
++            assert_eq!(part.material, expected);
++            assert_eq!(original.parts[i].material, materials[i], "headlights off keeps the original material");
++            assert_eq!(part.first_index, original.parts[i].first_index);
++            assert_eq!(part.index_count, original.parts[i].index_count);
++        }
++    }
++
+     /// track-scene.js `modelMaterial`'s record mapping.
+     #[test]
+     fn a_community_patch_3_record_draws_as_it_says() {
+diff --git a/tools/release/prepare-icon.ps1 b/tools/release/prepare-icon.ps1
+new file mode 100644
+index 0000000000000000000000000000000000000000..1d079f3f0400c9cc72c31ca57250d32cd520a94a
+--- /dev/null
++++ b/tools/release/prepare-icon.ps1
+@@ -0,0 +1,17 @@
++$ErrorActionPreference = 'Stop'
++$root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
++$png = Join-Path $root 'openmetalcrush-icon.png'
++$ico = Join-Path $root 'openmetalcrush.ico'
++if (-not (Test-Path $png)) {
++    Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/juanputrerasm/OpenMTM2/main/icons/icon-256.png' -OutFile $png
++}
++[byte[]]$data = [IO.File]::ReadAllBytes($png)
++if ($data.Length -lt 24 -or [BitConverter]::ToString($data,0,8) -ne '89-50-4E-47-0D-0A-1A-0A') { throw 'Invalid icon PNG' }
++if ([BitConverter]::ToString($data,16,8) -ne '00-00-01-00-00-00-01-00') { throw 'Expected 256x256 icon PNG' }
++$stream = [IO.File]::Create($ico)
++$writer = New-Object IO.BinaryWriter($stream)
++try {
++    $writer.Write([uint16]0); $writer.Write([uint16]1); $writer.Write([uint16]1)
++    $writer.Write([byte[]]@(0,0,0,0)); $writer.Write([uint16]1); $writer.Write([uint16]32)
++    $writer.Write([uint32]$data.Length); $writer.Write([uint32]22); $writer.Write($data)
++} finally { $writer.Dispose() }
+diff --git a/vendor/openphotex/openphotex-sim/src/mtm2/truck/controls.rs b/vendor/openphotex/openphotex-sim/src/mtm2/truck/controls.rs
+index 3f445cd6ac0a0028cc93b44141c02423bdcdf97e..c822a024aa610da1dd5694d17fc27547ca603e38 100644
+--- a/vendor/openphotex/openphotex-sim/src/mtm2/truck/controls.rs
++++ b/vendor/openphotex/openphotex-sim/src/mtm2/truck/controls.rs
+@@ -7,7 +7,7 @@
+ //! - With automatic shifting, braking while stopped or rolling backwards selects Reverse and the brake key then
+ //!   drives; accelerating in Reverse selects first gear again. In a drag race this waits until the truck has passed
+ //!   more than 3 course segments.
+-//! - Without automatic shifting, releasing the accelerator leaves the throttle where it is (only braking clears it).
++//! - Local fix: manual shifting also ramps throttle down when the accelerator is released.
+ //! - Steering keeps the shaped angle s. Each frame the linear angle 0.45 · (|s| / 0.45)^(1/e) is recovered with the
+ //!   previous exponent, moved by dt′ while a turn key is held (and back towards 0 at 4 × dt′ when not), clamped to
+ //!   ±0.45, and shaped again: s = sign · 0.45 · (|lin| / 0.45)^e, e = (1 + 0.25 · response) · clamp(|v_fwd| · 0.025,
+@@ -45,6 +45,9 @@ pub struct ControlState {
+     pub throttle: f64,
+     pub brake_front: f64,
+     pub brake_rear: f64,
++    /// Experimental local MTM handbrake, independent of the service brake.
++    pub handbrake: bool,
++    pub mtm_physics_enhancements: bool,
+     /// Front steering angle, rad (positive right).
+     pub steer: f64,
+     pub rear_steer: f64,
+@@ -99,6 +102,8 @@ pub fn create_control_state(gear: i32) -> ControlState {
+         throttle: 0.0,
+         brake_front: 0.0,
+         brake_rear: 0.0,
++        handbrake: false,
++        mtm_physics_enhancements: true,
+         steer: 0.0,
+         rear_steer: 0.0,
+         gear,
+@@ -123,7 +128,7 @@ pub fn apply_keyboard(c: &mut ControlState, keys: &KeyInput, ctx: &ControlContex
+         c.brake_front = 0.0;
+         c.brake_rear = 0.0;
+         c.throttle = min(1.0, c.throttle + up);
+-    } else if c.gear != gear::REVERSE && ctx.auto_shift && c.throttle != 0.0 {
++    } else if (!ctx.auto_shift || c.gear != gear::REVERSE) && c.throttle != 0.0 {
+         c.throttle = max(0.0, c.throttle - down);
+     }
+ 
+diff --git a/vendor/openphotex/openphotex-sim/src/mtm2/truck/drivetrain.rs b/vendor/openphotex/openphotex-sim/src/mtm2/truck/drivetrain.rs
+index ff2cb9d12a14a6aa48ccb8e6f4d1839354ea852d..403f5a3613673901ea514d51c897fd122b87a92e 100644
+--- a/vendor/openphotex/openphotex-sim/src/mtm2/truck/drivetrain.rs
++++ b/vendor/openphotex/openphotex-sim/src/mtm2/truck/drivetrain.rs
+@@ -118,8 +118,8 @@ pub struct GearboxContext {
+ }
+ 
+ /// The gearbox step (0x477520). Automatic: up above 7000 rpm from first or second, down below 3500 rpm from second
+-/// or third; requests are ignored. Manual: up to third, down from second or third at any speed, down from Neutral or
+-/// Reverse only when not rolling forward. Park holds both brakes on. With `auto_override` (optional handling, not the
++/// or third; requests are ignored. Manual: forward, Neutral and Reverse may be selected at any speed.
++/// Park requires a stopped truck. Park holds both brakes on. With `auto_override` (optional handling, not the
+ /// game's) a request in automatic is taken as the manual box would, then the gear holds (`shift_hold`) until the
+ /// engine reaches its redline (up) or falls under the downshift rpm (down).
+ pub fn step_gearbox(b: &mut ControlState, ctx: &GearboxContext) {
+@@ -140,7 +140,12 @@ pub fn step_gearbox(b: &mut ControlState, ctx: &GearboxContext) {
+     let down = if auto_shift {
+         rpm < ENGINE.downshift_rpm && b.gear >= gear::SECOND
+     } else {
+-        b.shift_request < 0 && (b.gear > gear::FIRST || (b.gear > gear::PARK && ctx.forward_speed <= 0.0))
++        b.shift_request < 0 && if ctx.auto_shift {
++            b.gear > gear::FIRST || (b.gear > gear::PARK && ctx.forward_speed <= 0.0)
++        } else {
++            let next = if ctx.drag_staging && b.gear == gear::NEUTRAL { gear::PARK } else { b.gear - 1 };
++            next > gear::PARK || (next == gear::PARK && ctx.forward_speed.abs() < 0.1)
++        }
+     };
+     if down {
+         b.gear = if ctx.drag_staging && b.gear == gear::NEUTRAL { gear::PARK } else { b.gear - 1 };
+diff --git a/vendor/openphotex/openphotex-sim/src/mtm2/truck/dynamics.rs b/vendor/openphotex/openphotex-sim/src/mtm2/truck/dynamics.rs
+index b5665ed9ab92670cb5dba318a24aad005b678b34..c60f261d376a59bb52687b0a375cd16db1ff222a 100644
+--- a/vendor/openphotex/openphotex-sim/src/mtm2/truck/dynamics.rs
++++ b/vendor/openphotex/openphotex-sim/src/mtm2/truck/dynamics.rs
+@@ -235,7 +235,8 @@ pub fn step_truck(s: &mut Mtm2TruckState, p: &Mtm2TruckParams, ctx: &StepContext
+ 
+     for i in 0..4 {
+         let front = i < 2;
+-        let brake = if front { c.brake_front } else { c.brake_rear };
++        let locked = !front && c.handbrake && ctx.human;
++        let brake = if locked { 1.0 } else if front { c.brake_front } else { c.brake_rear };
+         if !s.tires[i].on_ground {
+             // In the air the engine winds towards the wheel's spin or the throttle (§5.2).
+             let t = &mut s.tires[i];
+@@ -276,7 +277,21 @@ pub fn step_truck(s: &mut Mtm2TruckState, p: &Mtm2TruckParams, ctx: &StepContext
+         if s.rpm > ENGINE.max_rpm {
+             s.rpm = ENGINE.max_rpm;
+         }
+-        let torque = delivered_torque(s.rpm, c.throttle, &driver);
++        // During a powered manual reversal, the wheels slip instead of
++        // coupling engine rpm to road speed. Apply available reverse traction
++        // immediately, without changing normal reverse driving or handbraking.
++        let reverse_slip = ctx.human && !p.auto_shift && !c.handbrake
++            && brake == 0.0 && c.throttle > 0.0 && ratio < 0.0 && f.v_fwd > 0.0;
++        let torque_rpm = if reverse_slip { s.rpm.min(4000.0) } else { s.rpm };
++        // Human launch assist: fade smoothly to zero at 15 mph, without
++        // affecting powered reversals, braking, or AI trucks.
++        let launch = if c.mtm_physics_enhancements && ctx.human && !c.handbrake && brake == 0.0
++            && ratio != 0.0 && ratio * f.v_fwd >= 0.0
++        {
++            (1.0 - speed / (1.5 * MPH_10)).clamp(0.0, 1.0)
++        } else { 0.0 };
++        let torque = delivered_torque(torque_rpm, c.throttle, &driver)
++            * (1.0 + 0.30 * launch * c.throttle);
+         let split = if front { TRUCK.torque_split_front } else { TRUCK.torque_split_rear };
+         let mut drive = p.transfer_ratio * ratio * (torque / r) * split * 0.5;
+         // Static hold below 10 mph (§14.4).
+@@ -288,20 +303,82 @@ pub fn step_truck(s: &mut Mtm2TruckState, p: &Mtm2TruckParams, ctx: &StepContext
+             dd = hold_rule(dd, slope, hold);
+         }
+         let lim = 0.8 * grip;
++        // Excess requested drive above the contact limit accelerates the
++        // rear wheel rather than adding fictitious body thrust.
++        let launch_excess = if !front && launch > 0.0 && c.throttle > 0.0 {
++            ((drive + dd) * ratio.signum() - lim).max(0.0)
++        } else { 0.0 };
+         if drive + dd > lim {
+             drive -= drive + dd - lim;
+         }
+         if drive + dd < -lim {
+             drive -= drive + dd + lim;
+         }
+-        let ff = drive + dd;
++        // A locked rear wheel receives no engine drive; sliding friction opposes motion.
++        let ff = if locked { dd.clamp(-lim, lim) } else { drive + dd };
+         ground_f[i] = [f.sd * ff, 0.0, f.cd * ff];
+         let t = &mut s.tires[i];
+-        t.spin = f.v_fwd / r;
++        // Manual direction changes: the driven wheels can spin against the
++        // truck's momentum. Keep the original traction-limited body force.
++        // The existing handbrake takes priority and is unchanged.
++        let previous_spin = t.spin;
++        t.spin = if locked {
++            0.0
++        } else if ctx.human && !p.auto_shift && !c.handbrake && brake == 0.0
++            && c.throttle > 0.0 && ratio != 0.0
++        {
++            let driven_spin = s.rpm * TWO_PI / (ratio * p.transfer_ratio * 60.0)
++                * c.throttle;
++            let road_spin = f.v_fwd / r;
++            // Preserve powered reversal spin through zero road speed, then
++            // blend naturally into rolling as road speed catches up.
++            let direction = ratio.signum();
++            let was_slipping = (previous_spin - road_spin) * direction > 0.01;
++            if ratio * f.v_fwd < 0.0 || was_slipping {
++                if !c.mtm_physics_enhancements {
++                    direction * (road_spin * direction).max(driven_spin * direction)
++                } else {
++                // Retain wheel momentum through the zero-speed crossing.
++                // Relax toward driven speed rather than snapping to idle RPM.
++                let retained = (previous_spin * direction).max(0.0)
++                    * (-2.0 * dt).exp();
++                // Keep a powered reversal spinning across standstill. The
++                // floor is strongest while moving against the selected gear,
++                // then fades over the first 5 mph in the selected direction.
++                // This changes wheel rotation only, not contact forces.
++                let reversal_fade = (1.0 - (s.bvel[2] * direction).max(0.0)
++                    / (0.5 * MPH_10)).clamp(0.0, 1.0);
++                let reversal_floor = 4000.0 * TWO_PI
++                    / (ratio.abs() * p.transfer_ratio * 60.0)
++                    * c.throttle * reversal_fade;
++                direction * (road_spin * direction)
++                    .max(driven_spin * direction)
++                    .max(retained)
++                    .max(reversal_floor)
++                }
++            } else {
++                road_spin
++            }
++        } else {
++            f.v_fwd / r
++        };
++        if !front && launch > 0.0 && c.throttle > 0.0 && !locked {
++            let direction = ratio.signum();
++            let road_spin = f.v_fwd / r;
++            // Approximate wheel inertia and slip relaxation; cap overspeed
++            // for a short launch chirp rather than an unlimited burnout.
++            let previous_slip = ((previous_spin - road_spin) * direction).max(0.0);
++            let slip = (previous_slip + launch_excess * r / 80.0 * dt)
++                * (-5.0 * dt).exp();
++            let slip = slip.min(12.0 * launch * c.throttle);
++            t.spin = direction * (t.spin * direction).max(road_spin * direction + slip);
++        }
+         t.angle = wrap_pi(t.angle + t.spin * dt);
+         if ctx.difficulty != difficulty::ROOKIE {
+             t.grip = max(0.0, t.grip * t.grip - ff * ff).sqrt();
+         }
++        // Keep only 15% of the remaining lateral grip on the locked rear axle.
++        if locked { t.grip *= 0.15; }
+     }
+ 
+     total_grip = s.tires.iter().fold(0.0, |a, t| a + t.grip);
