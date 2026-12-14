@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.6 — for OpenMetalCrush v0.7.5 b10
+
+Cumulative release based on v2.0 and the tested internal v2.6 RT bugfix build. Includes v1.0 and v2.0 changes.
+
+- Added optional Ray-Traced Vehicle Lights (off by default), using deterministic visibility rays. Improved vehicle-light occlusion for supported opaque and alpha-tested geometry and corrected shader declarations when sun RT is disabled.
+- Corrected two RT texture-layer index masks (8 bits rather than 16) to exclude material flags.
+- Reduced projected rear running, brake and reverse light intensity by 30%, preserving lens and headlight brightness.
+- Added subtle glow around the active 3D cockpit shifter marking.
+- Added a POD source-folder filter for tracks and trucks, with the selected folder remembered and related selection screens filtered.
+- Retained the stable v2.0 sun RT, AO, GI and reflection algorithms; no experimental sampling, extra ray counts or denoising from 2.1–2.3.
+
+Some scenery (notably vegetation and thin objects) may still not cast vehicle-light shadows. The cumulative patch was applied to a clean copy of the exact upstream base and all 672 resulting files matched the tested v2.6 archive byte for byte.
+
 ## v2.0 — for OpenMetalCrush v0.7.5 b10
 
 Cumulative release based on the tested internal build 14.14-clean. Includes all v1.0 changes.
