@@ -1,8 +1,13 @@
-# OpenMetalCrush v0.7.5 — Custom Patch v2.6
+# OpenMetalCrush v0.7.5 — Custom Patch v2.7
 
-Unofficial cumulative custom patch for OpenMetalCrush. Custom Patch 2.6 is the tested cumulative release, based on 2.0 with the additional changes below. It includes all changes from Custom Patch 1.0 and 2.0.
+Unofficial cumulative custom patch for OpenMetalCrush. Custom Patch 2.7 builds on the tested public 2.6 release, with new camera and control options. It includes all previous Custom Patch improvements.
 
 ## Features
+
+- Reorganized keyboard and gamepad controls into clear groups, with a separate Mouse page.
+- Independent mouse and right-stick camera rotation toggles; remappable camera zoom and optional, reversible mouse-wheel zoom.
+- Camera system labels for all 20 views, corrected in-game camera captions, and number-key selection of the first ten checked Short Camera Cycle views.
+- Larger, adaptive Keys window and contextual System, Replay, Free Camera, and GOLD / Z-mode shortcut reference pages.
 
 - Optional Ray-Traced Vehicle Lights: deterministic visibility rays for projected headlight and rear-light illumination, including opaque and alpha-tested occluders supported by the engine. Off by default; requires a supported Vulkan ray-query device and Smooth textures.
 - Fixed two RT texture-layer masks so material flags cannot corrupt the texture index.
@@ -26,18 +31,18 @@ Check [Releases](https://github.com/och-dx/OpenMetalCrush-CustomPatch/releases) 
 
 The cumulative patch targets the exact upstream v0.7.5 b10 revision [ccc7dbf1aecf461456ad8043137d1065ed9d7a72](https://github.com/juanputrerasm/OpenMetalCrush/commit/ccc7dbf1aecf461456ad8043137d1065ed9d7a72).
 
-Download [Custom Patch v2.6](OpenMetalCrush-0.7.5-CustomPatch-v2.6.patch), place it in the root of a clean checkout of the revision above, and run:
+Download [Custom Patch v2.7](OpenMetalCrush-0.7.5-CustomPatch-v2.7.patch), place it in the root of a clean checkout of the revision above, and run:
 
 ```cmd
-git apply --check OpenMetalCrush-0.7.5-CustomPatch-v2.6.patch
-git apply --whitespace=nowarn OpenMetalCrush-0.7.5-CustomPatch-v2.6.patch
+git apply --check OpenMetalCrush-0.7.5-CustomPatch-v2.7.patch
+git apply --whitespace=nowarn OpenMetalCrush-0.7.5-CustomPatch-v2.7.patch
 ```
 
 On Windows, run `BUILD-WINDOWS.bat` from an x64 Native Tools Command Prompt for Visual Studio 2022 with Rust installed. The executable is generated under `target\x86_64-pc-windows-msvc\release\`.
 
 ## Maintaining the patch
 
-The v2.6 patch is cumulative, not incremental. The v1.0 and v2.0 patches remain in this repository for reference. To port v2.6 to a future upstream revision, start with the exact base commit above, apply and commit the patch, then rebase or merge onto the desired upstream revision and resolve any conflicts. Apply only one cumulative patch to the clean upstream base. Do not stack v1.0, v2.0 and v2.6.
+The v2.7 patch is cumulative, not incremental. The v1.0, v2.0, and v2.6 patches remain in this repository for reference. To port v2.7 to a future upstream revision, start with the exact base commit above, apply and commit the patch, then rebase or merge onto the desired upstream revision and resolve any conflicts. Apply only one cumulative patch to the clean upstream base. Do not stack different cumulative patches.
 
 This repository distributes custom source changes, not original game assets. The patch version is independent of the upstream game version.
 

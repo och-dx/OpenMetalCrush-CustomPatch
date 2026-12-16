@@ -1,5 +1,19 @@
 # Changelog
 
+## v2.7 - for OpenMetalCrush v0.7.5 b10
+
+Based on public Custom Patch 2.6 and tested revision 8.
+
+- Reorganized keyboard and gamepad control groups and added a Mouse menu.
+- Independent camera rotation toggles for mouse and gamepad right stick.
+- Remappable zoom in/out, optional reversible mouse wheel zoom, per-camera zoom, and zoom reset on recenter.
+- Clear camera system labels and direct number-key shortcuts for the selected short cycle.
+- Fixed incorrect camera-system captions when switching views.
+- Added read-only System, Replay, Free Camera, and GOLD / Z-mode shortcuts; kept the reserved VR binding.
+- Larger Keys window with scroll fallback and bold category headings.
+
+Previous physics, graphics, and POD handling are unchanged.
+
 ## v2.6 — for OpenMetalCrush v0.7.5 b10
 
 Cumulative release based on v2.0 and the tested internal v2.6 RT bugfix build. Includes v1.0 and v2.0 changes.
