@@ -1,5 +1,21 @@
 # Changelog
 
+## v2.81 R12 - for OpenMetalCrush v0.7.5 b10
+
+Cumulative update based on public 2.7. New in this release:
+
+- Individual switches and descriptions for the seven optional MTM drivetrain/wheelspin enhancements; the master switch remembers the selections. Handbrake is independent. Throttle-release and manual direction-shift fixes remain active.
+- All Options tabs now share an adaptive dialog size.
+- Separate momentary Look Back settings for cockpit and external cameras, with descriptions in keyboard and gamepad controls. Shift reserves the legacy zoom controls only in Z-mode.
+- V-sync frame pacing follows the current monitor refresh rate, with actual FPS reporting and the manual limit still respected.
+- Monster Patrol emergency beacon illumination, while retaining the previous ordinary roof-lamp behavior.
+- Red and blue headlights use a 60% colored / 40% white linear-RGB filter for beams, surface lighting and replays.
+- Headlights and rear running/brake lights for lightless MTM1 trucks, with approximate body-fitted positions. Existing lamp records are preserved.
+- Fixed track-loading freezes caused by zero-frame WAV samples (backport of [CH-MM5's PR #24](https://github.com/juanputrerasm/OpenMetalCrush/pull/24)).
+
+This edition retains the public 2.7 POD discovery behavior, without the personal-only scan changes. No original game data is included. The cumulative source patch was verified against the exact upstream base; native Windows build and smoke testing are pending.
+
+
 ## v2.7 - for OpenMetalCrush v0.7.5 b10
 
 Based on public Custom Patch 2.6 and tested revision 8.
