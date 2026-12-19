@@ -13,7 +13,7 @@ Cumulative update based on public 2.7. New in this release:
 - Headlights and rear running/brake lights for lightless MTM1 trucks, with approximate body-fitted positions. Existing lamp records are preserved.
 - Fixed track-loading freezes caused by zero-frame WAV samples (backport of [CH-MM5's PR #24](https://github.com/juanputrerasm/OpenMetalCrush/pull/24)).
 
-This edition retains the public 2.7 POD discovery behavior, without the personal-only scan changes. No original game data is included. The cumulative source patch was verified against the exact upstream base; native Windows build and smoke testing are pending.
+This edition retains the public 2.7 POD discovery behavior, without the personal-only scan changes. No original game data is included. The cumulative source patch was verified against the exact upstream base; a native Windows x64 executable was supplied and its archive integrity, architecture and public-edition markers were checked. Full in-game validation was not independently performed.
 
 
 ## v2.7 - for OpenMetalCrush v0.7.5 b10

@@ -37,7 +37,7 @@ See [CHANGELOG.md](CHANGELOG.md).
 
 ## Windows builds
 
-The 2.81 R12 Windows build is pending native compilation and smoke testing. Check [Releases](https://github.com/och-dx/OpenMetalCrush-CustomPatch/releases) for published Windows builds. You need your own original MTM2 game resources.
+A native Windows x64 build of 2.81 R12 was supplied by the contributor. Check [Releases](https://github.com/och-dx/OpenMetalCrush-CustomPatch/releases) for published Windows builds. You need your own original MTM2 game resources.
 
 ## Build from source
 
