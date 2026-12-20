@@ -1,5 +1,15 @@
 # Changelog
 
+## v3.00 - for OpenMetalCrush v0.8.1
+
+- Rebased the public custom patch onto the exact upstream 0.8.1 release.
+- Added configurable lighting presets and independently tunable individual headlights and roof lamps, optional roof-lamp combining, beacon intensity, improved illumination and cockpit roof-light shielding.
+- Fixed MTM1 reverse lights, beacon illumination and the Freepack roof bank; added independent auxiliary light cycling.
+- Restored optional MTM drivetrain and handbrake controls; fixed Look Back orbit, Ctrl input and G cockpit/gauge cycling.
+- Vertically resizable, shared Options window with persistent height and aligned lighting sliders.
+
+Based on contributor-approved R14 gameplay; the public build removes the personal POD-folder filter. 807 logic and 76 UI tests passed, plus fourteen focused lighting checks and eleven shader validations on the shared renderer. Windows x64 cross-built and archive checked. No retail game data included.
+
 ## v2.81 R12 - for OpenMetalCrush v0.7.5 b10
 
 Cumulative update based on public 2.7. New in this release:
