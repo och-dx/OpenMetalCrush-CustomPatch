@@ -1,8 +1,17 @@
-# OpenMetalCrush v0.8.1 — Custom Patch 3.10
+# OpenMetalCrush v0.8.1 — Custom Patch 3.20
 
 Unofficial cumulative custom patch built on Juan's OpenMetalCrush 0.8.1. All original game data remains separate.
 
-## What's new in 3.10
+## What's new in 3.20
+
+- Added headlights-on backlighting for the seven auxiliary gauges in the updated default 3D cockpit.
+- Fixed flickering around switches, windows, wires and instruments, and subtle cockpit vibration while driving.
+- Corrected overly glossy PBR materials on the steering wheel, headliner and protective padding. External material packs can still override them.
+- Supports both stock and updated default 3D cockpit PODs without modifying them. All public 3.10 features are retained; the personal POD-folder filter and retail game data are not included.
+
+Cockpit changes submitted upstream in [PR #30](https://github.com/juanputrerasm/OpenMetalCrush/pull/30).
+
+## Features introduced in 3.10
 
 - Fixed settings loading when both legacy and current RT AO keys are present. Regular AO and RT AO are saved independently; RT AO takes priority when ray tracing is active.
 - Individually assign analog right-stick camera directions, with separate distance and field-of-view zoom (Shift + mouse wheel or Shift + plus/minus).
@@ -30,12 +39,12 @@ Use a working OpenMetalCrush 0.8.1 installation. Back up and replace only `openm
 
 ## Build from source
 
-Download [Custom Patch 3.10](OpenMetalCrush-0.8.1-CustomPatch-v3.10.patch) and apply it to the **exact** [upstream 0.8.1 revision 15deb3b558bbb08408b617aa8038e13d10037d1d](https://github.com/juanputrerasm/OpenMetalCrush/commit/15deb3b558bbb08408b617aa8038e13d10037d1d):
+Download [Custom Patch 3.20](OpenMetalCrush-0.8.1-CustomPatch-v3.20.patch) and apply it to the **exact** [upstream 0.8.1 revision 15deb3b558bbb08408b617aa8038e13d10037d1d](https://github.com/juanputrerasm/OpenMetalCrush/commit/15deb3b558bbb08408b617aa8038e13d10037d1d):
 
 ```cmd
 git checkout 15deb3b558bbb08408b617aa8038e13d10037d1d
-git apply --check OpenMetalCrush-0.8.1-CustomPatch-v3.10.patch
-git apply OpenMetalCrush-0.8.1-CustomPatch-v3.10.patch
+git apply --check OpenMetalCrush-0.8.1-CustomPatch-v3.20.patch
+git apply OpenMetalCrush-0.8.1-CustomPatch-v3.20.patch
 BUILD-WINDOWS.bat
 ```
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## v3.20 - for OpenMetalCrush v0.8.1
+
+- Added headlights-on backlighting for the seven auxiliary gauges in the updated default 3D cockpit.
+- Fixed flickering around switches, windows, wires and instruments, and subtle cockpit vibration while driving.
+- Corrected overly glossy PBR materials on the steering wheel, headliner and protective padding. External material packs can still override them.
+- Supports both stock and updated default 3D cockpit PODs without modifying them. All public 3.10 features are retained; the personal POD-folder filter and retail game data are not included.
+
+Based on the in-game-tested R26 cockpit fixes; submitted upstream in [PR #30](https://github.com/juanputrerasm/OpenMetalCrush/pull/30).
+
 ## v3.10 - for OpenMetalCrush v0.8.1
 
 - Fixed settings loading when both legacy and current RT AO keys are present. Regular AO and RT AO are saved independently; RT AO takes priority when ray tracing is active.
