@@ -1,5 +1,16 @@
 # Changelog
 
+## v3.10 - for OpenMetalCrush v0.8.1
+
+- Fixed settings loading when both legacy and current RT AO keys are present. Regular AO and RT AO are saved independently; RT AO takes priority when ray tracing is active.
+- Individually assign analog right-stick camera directions, with separate distance and field-of-view zoom (Shift + mouse wheel or Shift + plus/minus).
+- Multiple bindings per action; conflicting inputs are automatically moved to the new action.
+- Zoom feedback on single presses and holds; Recenter Camera resets both zoom types. Momentary Look Back restores the prior orbit.
+- Correct Ctrl input handling, and a smaller optimized Windows executable.
+- Retains all public 3.00 physics, lighting, vehicle fixes and resizable Options features. No personal POD-folder filter or retail game data.
+
+The combined AO and controller fixes were tested by Juan and submitted upstream in [PR #29](https://github.com/juanputrerasm/OpenMetalCrush/pull/29). This release is cumulative from public 3.00.
+
 ## v3.00 - for OpenMetalCrush v0.8.1
 
 - Rebased the public custom patch onto the exact upstream 0.8.1 release.

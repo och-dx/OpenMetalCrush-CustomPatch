@@ -1,8 +1,17 @@
-# OpenMetalCrush v0.8.1 — Custom Patch 3.00
+# OpenMetalCrush v0.8.1 — Custom Patch 3.10
 
 Unofficial cumulative custom patch built on Juan's OpenMetalCrush 0.8.1. All original game data remains separate.
 
-## What's new in 3.00
+## What's new in 3.10
+
+- Fixed settings loading when both legacy and current RT AO keys are present. Regular AO and RT AO are saved independently; RT AO takes priority when ray tracing is active.
+- Individually assign analog right-stick camera directions, with separate distance and field-of-view zoom (Shift + mouse wheel or Shift + plus/minus).
+- Multiple bindings per action; conflicting inputs are automatically moved to the new action.
+- Zoom feedback on single presses and holds; Recenter Camera resets both zoom types. Momentary Look Back restores the prior orbit.
+- Correct Ctrl input handling, and a smaller optimized Windows executable.
+- Retains all public 3.00 physics, lighting, vehicle fixes and resizable Options features. No personal POD-folder filter or retail game data.
+
+## Features introduced in 3.00
 
 - Customizable headlights and roof lights with Default and Modern presets; independently adjust the distance lit, width, visible rays and softness. Roof light intensity and beacon intensity are adjustable.
 - Restored individual lamp shadows, corrected roof light illumination on surfaces and blocked direct roof-light leakage into the 3D cockpit.
@@ -21,12 +30,12 @@ Use a working OpenMetalCrush 0.8.1 installation. Back up and replace only `openm
 
 ## Build from source
 
-Download [Custom Patch 3.00](OpenMetalCrush-0.8.1-CustomPatch-v3.00.patch) and apply it to the **exact** [upstream 0.8.1 revision b42def252a3b4f9d65e6c5982fe68a695bfa6f70](https://github.com/juanputrerasm/OpenMetalCrush/commit/b42def252a3b4f9d65e6c5982fe68a695bfa6f70):
+Download [Custom Patch 3.10](OpenMetalCrush-0.8.1-CustomPatch-v3.10.patch) and apply it to the **exact** [upstream 0.8.1 revision 15deb3b558bbb08408b617aa8038e13d10037d1d](https://github.com/juanputrerasm/OpenMetalCrush/commit/15deb3b558bbb08408b617aa8038e13d10037d1d):
 
 ```cmd
-git checkout b42def252a3b4f9d65e6c5982fe68a695bfa6f70
-git apply --check OpenMetalCrush-0.8.1-CustomPatch-v3.00.patch
-git apply OpenMetalCrush-0.8.1-CustomPatch-v3.00.patch
+git checkout 15deb3b558bbb08408b617aa8038e13d10037d1d
+git apply --check OpenMetalCrush-0.8.1-CustomPatch-v3.10.patch
+git apply OpenMetalCrush-0.8.1-CustomPatch-v3.10.patch
 BUILD-WINDOWS.bat
 ```
 
