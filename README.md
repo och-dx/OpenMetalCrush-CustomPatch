@@ -1,44 +1,33 @@
-# OpenMetalCrush 0.8.2 · Custom Patch 3.30
+# OpenMetalCrush Custom Patch 3.12 Wheelie Test
 
-Unofficial patch for [OpenMetalCrush](https://github.com/juanputrerasm/OpenMetalCrush).
+[Download the playtest](https://github.com/och-dx/OpenMetalCrush-CustomPatch/releases/tag/v3.12) · [Stable release](https://github.com/och-dx/OpenMetalCrush-CustomPatch/releases/latest)
 
-[Download the latest release](https://github.com/och-dx/OpenMetalCrush-CustomPatch/releases/latest) · [Changelog](CHANGELOG.md)
+## Try tap-and-hold wheelies
 
-## Wheelies are here
+This is an optional playtest for OpenMetalCrush 0.8.2. It uses the public 3.30 code with new wheelie controls. The 3.12 number identifies this test branch. You can keep your current EXE.
 
-Turn on **Options → Crazy Shit → Wheelie control** before starting a race. From a stop, floor it in first gear. Ease off to bring the front wheels down. Works with automatic or manual shifting, even without NOS or the supercharger.
+1. Download **OpenMetalCrush-3.12-Windows-x64.zip** below. Extract it into your working game folder and run **openmetalcrush3.12.exe**.
+2. Open **Options → Crazy Shit**, check **Wheelie control**, choose a mode and save before the race.
+3. Try a flat stretch in an offline MTM2 or CP4 race. No NOS, supercharger or mod loader required.
 
-The six switches apply to your truck in offline MTM2 and CP4 races. EVO vehicles are excluded. Only NOS starts enabled.
+**Automatic** keeps the original hard launch. Floor it in first gear to lift the front.
 
-- **NOS** — Hold **E** while accelerating in a forward gear. Release it or brake to cut boost. You can rebind it under Driving.
-- **Supercharger** — Adds power as revs build. The blower whine climbs with RPM and drops when you shift.
-- **Five-speed transmission** — Keeps the original first three gears and adds fourth and fifth for higher speeds.
-- **Wheelie control** — Sends more torque to the rear wheels on a hard launch.
-- **Rolling coal** — Black exhaust smoke under heavy throttle.
-- **Exhaust flames** — Flames during NOS and short bursts on gear changes. Exhaust position can vary on custom trucks.
+**Manual** lets you accelerate normally until you ask for a wheelie. From a stop or at low speed in first gear, tap the gas briefly (under 0.3 seconds), let go, then press again within half a second and hold. Keep holding through gear changes. Release the gas or brake to bring the truck down. The mode works with either transmission.
 
-## Advanced hill camera
+Start at **32°**. You can adjust the target from **15° to 60°**. The angle is a target, and steep settings can vary more with the truck and terrain. EVO vehicles and online races are excluded.
 
-Select **Options → Advanced → Cameras → Hill Following → Advanced**. The chase camera looks ahead and tilts as you approach a hill or crest. It checks bridge decks to keep the view on the road when the ground drops away underneath. Off, Classic and Advanced share one selector. Classic remains the default.
+**Feedback wanted** — Did it trigger when you intended? Did the truck hold steady through shifts and land naturally? Please include your truck, track, angle, transmission and input device. Thanks to everyone testing and to the Discord player who suggested the double tap!
 
-## Also included
-
-This release moves the patch to JP's OpenMetalCrush 0.8.2 and keeps the optional MTM handbrake and drivetrain settings under **Options → Game**.
-
-## Install on Windows
-
-Extract the Windows x64 ZIP into a working OpenMetalCrush 0.8.2 installation and launch `openmetalcrush3.30.exe`. You can keep your original EXE alongside it. Both sound effects are embedded. No game data is included.
-
-Thanks to JP and everyone on Discord who suggested features and tested the patch!
+The source ZIP contains the full patched project. The standalone patch applies to the upstream revision listed in the README. No retail game data is included.
 
 ## Build from source
 
-Download [Custom Patch 3.30](OpenMetalCrush-0.8.2-CustomPatch-v3.30.patch) and apply it to the **exact** [upstream 0.8.2 revision 7a99229c71a7973dcf48c5ccb7a1e88095c9c35a](https://github.com/juanputrerasm/OpenMetalCrush/commit/7a99229c71a7973dcf48c5ccb7a1e88095c9c35a):
+Download [Custom Patch 3.12](OpenMetalCrush-0.8.2-CustomPatch-v3.12.patch) and apply it to the **exact** [upstream 0.8.2 revision 7a99229c71a7973dcf48c5ccb7a1e88095c9c35a](https://github.com/juanputrerasm/OpenMetalCrush/commit/7a99229c71a7973dcf48c5ccb7a1e88095c9c35a):
 
 ```cmd
 git checkout 7a99229c71a7973dcf48c5ccb7a1e88095c9c35a
-git apply --check OpenMetalCrush-0.8.2-CustomPatch-v3.30.patch
-git apply OpenMetalCrush-0.8.2-CustomPatch-v3.30.patch
+git apply --check OpenMetalCrush-0.8.2-CustomPatch-v3.12.patch
+git apply OpenMetalCrush-0.8.2-CustomPatch-v3.12.patch
 BUILD-WINDOWS.bat
 ```
 
