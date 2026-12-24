@@ -1,0 +1,38 @@
+name: Publish Custom Patch 3.12
+on:
+  push:
+    branches: [release/3.12-wheelie-test]
+    paths: [SHA256SUMS]
+permissions:
+  contents: write
+jobs:
+  release:
+    if: github.repository == 'och-dx/OpenMetalCrush-CustomPatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_REPO: och-dx/OpenMetalCrush-CustomPatch
+      RELEASE_COMMIT: b449374764d9a3d8a360076b709060fcd0522c6a
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Check the release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat windows.part0{0,1,2,3} > OpenMetalCrush-3.12-Windows-x64.zip
+          sha256sum --strict --check SHA256SUMS
+          unzip -tq OpenMetalCrush-3.12-source.zip
+          unzip -tq OpenMetalCrush-3.12-Windows-x64.zip
+      - name: Publish the verified ZIP files and patch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD~2)" = "$RELEASE_COMMIT"
+          gh release create v3.12 --prerelease --latest=false --target "$RELEASE_COMMIT" \
+            --title "OpenMetalCrush Custom Patch 3.12 Wheelie Test (0.8.2)" --notes-file release-notes.md \
+            OpenMetalCrush-3.12-Windows-x64.zip OpenMetalCrush-3.12-source.zip OpenMetalCrush-0.8.2-CustomPatch-v3.12.patch
