@@ -1,50 +1,44 @@
-# OpenMetalCrush v0.8.1 — Custom Patch 3.20
+# OpenMetalCrush 0.8.2 · Custom Patch 3.30
 
-Unofficial cumulative custom patch built on Juan's OpenMetalCrush 0.8.1. All original game data remains separate.
+Unofficial patch for [OpenMetalCrush](https://github.com/juanputrerasm/OpenMetalCrush).
 
-## What's new in 3.20
+[Download the latest release](https://github.com/och-dx/OpenMetalCrush-CustomPatch/releases/latest) · [Changelog](CHANGELOG.md)
 
-- Added headlights-on backlighting for the seven auxiliary gauges in the updated default 3D cockpit.
-- Fixed flickering around switches, windows, wires and instruments, and subtle cockpit vibration while driving.
-- Corrected overly glossy PBR materials on the steering wheel, headliner and protective padding. External material packs can still override them.
-- Supports both stock and updated default 3D cockpit PODs without modifying them. All public 3.10 features are retained; the personal POD-folder filter and retail game data are not included.
+## Wheelies are here
 
-Cockpit changes submitted upstream in [PR #30](https://github.com/juanputrerasm/OpenMetalCrush/pull/30).
+Turn on **Options → Crazy Shit → Wheelie control** before starting a race. From a stop, floor it in first gear. Ease off to bring the front wheels down. Works with automatic or manual shifting, even without NOS or the supercharger.
 
-## Features introduced in 3.10
+The six switches apply to your truck in offline MTM2 and CP4 races. EVO vehicles are excluded. Only NOS starts enabled.
 
-- Fixed settings loading when both legacy and current RT AO keys are present. Regular AO and RT AO are saved independently; RT AO takes priority when ray tracing is active.
-- Individually assign analog right-stick camera directions, with separate distance and field-of-view zoom (Shift + mouse wheel or Shift + plus/minus).
-- Multiple bindings per action; conflicting inputs are automatically moved to the new action.
-- Zoom feedback on single presses and holds; Recenter Camera resets both zoom types. Momentary Look Back restores the prior orbit.
-- Correct Ctrl input handling, and a smaller optimized Windows executable.
-- Retains all public 3.00 physics, lighting, vehicle fixes and resizable Options features. No personal POD-folder filter or retail game data.
+- **NOS** — Hold **E** while accelerating in a forward gear. Release it or brake to cut boost. You can rebind it under Driving.
+- **Supercharger** — Adds power as revs build. The blower whine climbs with RPM and drops when you shift.
+- **Five-speed transmission** — Keeps the original first three gears and adds fourth and fifth for higher speeds.
+- **Wheelie control** — Sends more torque to the rear wheels on a hard launch.
+- **Rolling coal** — Black exhaust smoke under heavy throttle.
+- **Exhaust flames** — Flames during NOS and short bursts on gear changes. Exhaust position can vary on custom trucks.
 
-## Features introduced in 3.00
+## Advanced hill camera
 
-- Customizable headlights and roof lights with Default and Modern presets; independently adjust the distance lit, width, visible rays and softness. Roof light intensity and beacon intensity are adjustable.
-- Restored individual lamp shadows, corrected roof light illumination on surfaces and blocked direct roof-light leakage into the 3D cockpit.
-- Press L to cycle all lights, headlights only, and off on trucks with roof lamps or beacons. Fixed MTM1 reverse lights, Monster Patrol beacon illumination and Freepack Iron Verdict roof-lamp classification.
-- Optional combined roof-light rendering for performance.
-- Restored optional MTM handbrake and seven individual drivetrain improvements, with a separate N/R speed-guard option.
-- Fixed momentary Look Back retaining the camera orbit, Ctrl bindings and cockpit/G gauge switching.
-- Vertically resizable shared Options window, with the preferred height saved.
-- The upstream 0.8.1 rendering and control improvements are retained. The personal POD-folder filter is not part of 3.00.
+Select **Options → Advanced → Cameras → Hill Following → Advanced**. The chase camera looks ahead and tilts as you approach a hill or crest. It checks bridge decks to keep the view on the road when the ground drops away underneath. Off, Classic and Advanced share one selector. Classic remains the default.
 
-See [CHANGELOG.md](CHANGELOG.md) and the [Releases page](https://github.com/och-dx/OpenMetalCrush-CustomPatch/releases).
+## Also included
+
+This release moves the patch to JP's OpenMetalCrush 0.8.2 and keeps the optional MTM handbrake and drivetrain settings under **Options → Game**.
 
 ## Install on Windows
 
-Use a working OpenMetalCrush 0.8.1 installation. Back up and replace only `openmetalcrush.exe`; keep your existing settings, runtime DLLs and game resources. This patch includes no retail game data. Lighting changes apply when starting the next race.
+Extract the Windows x64 ZIP into a working OpenMetalCrush 0.8.2 installation and launch `openmetalcrush3.30.exe`. You can keep your original EXE alongside it. Both sound effects are embedded. No game data is included.
+
+Thanks to JP and everyone on Discord who suggested features and tested the patch!
 
 ## Build from source
 
-Download [Custom Patch 3.20](OpenMetalCrush-0.8.1-CustomPatch-v3.20.patch) and apply it to the **exact** [upstream 0.8.1 revision 15deb3b558bbb08408b617aa8038e13d10037d1d](https://github.com/juanputrerasm/OpenMetalCrush/commit/15deb3b558bbb08408b617aa8038e13d10037d1d):
+Download [Custom Patch 3.30](OpenMetalCrush-0.8.2-CustomPatch-v3.30.patch) and apply it to the **exact** [upstream 0.8.2 revision 7a99229c71a7973dcf48c5ccb7a1e88095c9c35a](https://github.com/juanputrerasm/OpenMetalCrush/commit/7a99229c71a7973dcf48c5ccb7a1e88095c9c35a):
 
 ```cmd
-git checkout 15deb3b558bbb08408b617aa8038e13d10037d1d
-git apply --check OpenMetalCrush-0.8.1-CustomPatch-v3.20.patch
-git apply OpenMetalCrush-0.8.1-CustomPatch-v3.20.patch
+git checkout 7a99229c71a7973dcf48c5ccb7a1e88095c9c35a
+git apply --check OpenMetalCrush-0.8.2-CustomPatch-v3.30.patch
+git apply OpenMetalCrush-0.8.2-CustomPatch-v3.30.patch
 BUILD-WINDOWS.bat
 ```
 
