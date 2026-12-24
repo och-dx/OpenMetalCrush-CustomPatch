@@ -1,0 +1,36 @@
+name: Publish Custom Patch 3.30
+on:
+  push:
+    branches: [release/3.30]
+    paths: [SHA256SUMS]
+permissions:
+  contents: write
+jobs:
+  release:
+    if: github.repository == 'och-dx/OpenMetalCrush-CustomPatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_REPO: och-dx/OpenMetalCrush-CustomPatch
+      RELEASE_COMMIT: dc9c947334397d78b0e532353bfeb845ea3f1f7d
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check the release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum --strict --check SHA256SUMS
+          unzip -tq OpenMetalCrush-3.30-source.zip
+          unzip -tq OpenMetalCrush-3.30-Windows-x64.zip
+      - name: Publish the verified ZIP files and patch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$RELEASE_COMMIT"
+          gh release create v3.30 --target "$RELEASE_COMMIT" \
+            --title "OpenMetalCrush Custom Patch 3.30 (0.8.2)" --notes-file release-notes.md \
+            OpenMetalCrush-3.30-Windows-x64.zip OpenMetalCrush-3.30-source.zip OpenMetalCrush-0.8.2-CustomPatch-v3.30.patch
