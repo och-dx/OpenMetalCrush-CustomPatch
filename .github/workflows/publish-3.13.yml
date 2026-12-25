@@ -1,0 +1,36 @@
+name: Publish Custom Patch 3.13 R8
+on:
+  push:
+    branches: [release/3.13-wheelie-test]
+    paths: [SHA256SUMS]
+permissions:
+  contents: write
+jobs:
+  release:
+    if: github.repository == 'och-dx/OpenMetalCrush-CustomPatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_REPO: och-dx/OpenMetalCrush-CustomPatch
+      RELEASE_COMMIT: d02bc14d87696e07312951e9bbe69037f267a2a5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify release files
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$RELEASE_COMMIT"
+          cat windows.part0{0,1,2,3,4} > OpenMetalCrush-3.13-R8-Windows-x64.zip
+          sha256sum --strict --check SHA256SUMS
+          unzip -tq OpenMetalCrush-3.13-R8-source.zip
+          unzip -tq OpenMetalCrush-3.13-R8-Windows-x64.zip
+      - name: Publish 3.13 wheelie playtest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create v3.13 --prerelease --latest=false --target "$RELEASE_COMMIT" \
+            --title "OpenMetalCrush Custom Patch 3.13 R8 – Keyboard and Gamepad Wheelies (0.8.2)" --notes-file release-notes.md \
+            OpenMetalCrush-3.13-R8-Windows-x64.zip OpenMetalCrush-3.13-R8-source.zip OpenMetalCrush-0.8.2-CustomPatch-v3.13.patch
